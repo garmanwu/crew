@@ -14,7 +14,7 @@
 
 **跨模型协作。** 不同厂商的模型放进同一个组，主会话可以分派任务、读取各自的进展，组员之间也能直接对话（比如让一个写、一个审）。
 
-**匿名评议。** 重要决策让几个模型各写立场、匿名互评、再自行修正，最后得到一张分歧地图：共识、分歧的症结、被保留的少数派观点。不投票，不求一致。
+**交叉审阅。** 觉得当前对话有幻觉时，`/crew review astra 6.2` 在旁边分屏开一个只读的审阅者：它读取原对话（Claude Code、Codex、agy 三家的记录都能读），到原目录里核实文件和命令输出，在自己的窗格给出评估意见，不碰原对话。
 
 **按任务和额度派模型。** `/crew 开个做前端的` 会先读三家 CLI 的剩余额度，再结合排行榜和你自己的偏好给出推荐和理由，避免把最贵的模型开满、额度很快见底。
 
@@ -76,8 +76,8 @@ mkdir -p ~/.gemini/config/skills && ln -s ~/.claude/skills/crew ~/.gemini/config
 /crew                      # 列出菜单（每个已安装 CLI 的前 2 个模型，带剩余额度），回一行选择，如：2 design high
 /crew astra high           # 直接指定：模型 astra，effort high
 /crew 保存工作组            # 保存成员、模型、effort、会话 ID、分屏位置
-/crew panel 要不要做 X？    # 组员三轮匿名评议，main 汇总成分歧地图
 /crew 开个做前端的           # 按额度、排行榜和你的偏好推荐模型，确认后再开
+/crew review astra 6.2      # 开一个只读审阅者，检查当前对话有没有幻觉
 /crew 看看额度               # 三家 CLI 的剩余额度
 ```
 
@@ -130,28 +130,22 @@ python3 $CREW board --text      # 全组：忙/空闲/离线、现在做什么�
 python3 $CREW flow --add "实现@coder" --status 1 doing   # main 维护工作流程链条，显示在 board 里
 python3 $CREW task --now "…" --next "…"   # 登记自己的任务
 python3 $CREW watch --nudge     # 找出断线停住的成员并叫醒
+python3 $CREW review --model gpt-6.2-astra --focus "…"   # 只读审阅者，默认审调用者自己的对话
+python3 $CREW transcript --of design   # 把某个成员的对话导出成 Markdown（只读）
 python3 $CREW save
 python3 $CREW restore --dir <项目目录>
 ```
 
-### 匿名评议（panel）
+### 交叉审阅（review）
 
-组里有 3 个以上成员（最好来自不同厂商）时，可以让它们评议一个议题：
-
-```
-/crew panel 版型数据库要不要从 DXF 迁到自定义 JSON？背景见 SPEC.md
-```
-
-| 轮次 | 每个成员做什么 |
+| 步骤 | 做什么 |
 |---|---|
-| 1 独立立场 | 互不可见，各写一份立场 |
-| 2 互评 | 立场以 A、B、C… 匿名公开；对每份写最强反对意见和值得借鉴的点 |
-| 3 修正 | 评议匿名公开；写最终立场，开头说明因哪条论据改了什么、哪些仍坚持 |
-| 汇总 | main 只读匿名文件，写 `map.md`：共识、分歧与症结、少数派立场、立场变化、核心问题；之后揭晓代号 |
+| 导出 | 把被审对话（默认是发起者自己的）转成统一的 Markdown，存到 `.crew/review/<审阅者>/transcript.md`；工具输出过长只留头尾 |
+| 分屏 | 在被审 agent 的窗格旁新开 tmux 会话，进入它的工作目录 |
+| 启动 | 用指定模型启动，effort 至少 high；只读：Codex read-only 沙箱，Claude 和 agy 用 plan 模式 |
+| 审阅 | 审阅者核对事实断言、编造、证据和遗漏的要求，意见只写在自己的窗格；不能给任何 agent 发消息 |
 
-所有文件在 `<项目>/.crew/panel/<评议 ID>/`。没有投票，改不改主意由每个成员自己决定。盲写和匿名靠指令约束，不是强制隔离。
-
-脚本命令：`panel start --topic "..."`、`panel wait`、`panel next`、`panel status`、`panel reveal`。
+之后想让它看新进展，在它的窗格里说一句即可。
 
 ## 需要知道的
 
@@ -161,7 +155,6 @@ python3 $CREW restore --dir <项目目录>
 - tmux 会话名带目录名前缀，不同项目里同名的 agent 不会互相干扰。
 - 只恢复分屏结构，不恢复窗格的精确尺寸。
 - **main 是 Codex 时要以 full access 运行，并且在 tmux 里启动**：沙箱会拦住 tmux 和分屏；Codex 的后台进程也不能直接控制 iTerm2，分屏请求要由 tmux 代发。
-- 匿名评议只能由 main 发起和推进。
 - 没有"移除成员"命令：`tmux kill-session -t <目录名>-<名称>`，再从 `.crew.json` 里删掉对应成员。
 - **额度读取只在本机进行**：Codex 读 `~/.codex/sessions`，Claude Code 读 `~/.claude.json` 里的 `/usage` 缓存（必要时在隐藏终端里跑一次 `/usage`），agy 用临时状态栏命令读额度；都不发送对话、不联网。`CREW_NO_QUOTA=1` 可全部关闭。详见 SKILL.md 的"权限与隐私"。
 - 许可：MIT-0。

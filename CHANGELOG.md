@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0 — 2026-11-29
+
+- Removed the anonymous panel (`panel start / status / wait / next / reveal`) and its docs. `crew panel` is now an unknown command. Existing `.crew/panel/` folders in projects are left untouched; delete them by hand if no longer needed.
+- `review --model <m> [--effort] [--of <member>] [--focus "…"]`: opens a read-only reviewer beside the reviewed agent's pane, in that agent's working folder, with effort high or above (lower requests are raised). It gets the conversation as `.crew/review/<reviewer>/transcript.md` and writes its assessment in its own pane. Read-only means Codex `-s read-only -a never`, Claude `--permission-mode plan` with Edit/Write/NotebookEdit/ExitPlanMode disallowed, agy `--mode plan`; `send` refuses reviewers. Reviewers are members, so `save` / `restore` keep them, still read-only.
+- `transcript [--of <member> | --agent <cli> --session-id <id>] [--from N]`: any conversation as Markdown on stdout, without writing anything. Readers for Claude Code (current branch of the message tree, parallel tool calls and pre-compaction history kept), Codex (raw response items, so refused commands are not lost) and agy (`brain/<id>/.system_generated/logs/transcript_full.jsonl`).
+- `spawn` and `review` share the group setup and pane launch code; `restore` reopens a member in its own `cwd` when it has one; `board` marks reviewers.
+
 ## 1.4.1 — 2026-11-27
 
 - Claude to Claude: `send` delivers itself again (typed only when the receiver's input box is empty and the keyboard idle, otherwise queued) instead of returning `use: SendMessage` for the sender to act on. Sessions that had not reloaded the skill could take the `ok: true` result as sent and lose the message. `send --typed` is still accepted and does nothing extra.

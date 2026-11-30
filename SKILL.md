@@ -1,8 +1,8 @@
 ---
 name: crew
-description: Split the current iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session; members message each other, run a three-round anonymous review that maps disagreements instead of voting, read each CLI's remaining quota and recommend a model per task from quota, a leaderboard snapshot and personal preferences, and save and restore the whole group with its conversations. macOS + iTerm2. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this anonymously, which model for frontend, show quota, save or restore the crew. 在 iTerm2 分屏新开 tmux 里的 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，三轮匿名评议，读取三家额度并按任务推荐模型，保存与一键恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、让大家评议一下、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
-version: 1.4.1
-argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | advise <task> | quota | rankings | panel <topic> | board | task | status | save | restore | doctor]"
+description: Split the current iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session; members message each other, open a read-only reviewer beside a conversation it suspects of hallucinating (cross-CLI: it reads the other agent's transcript and comments in its own pane), read each CLI's remaining quota and recommend a model per task from quota, a leaderboard snapshot and personal preferences, and save and restore the whole group with its conversations. macOS + iTerm2. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, have opus check for hallucinations, which model for frontend, show quota, save or restore the crew. 在 iTerm2 分屏新开 tmux 里的 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，开只读审阅者检查对话里的幻觉（可跨 CLI 读取原对话），读取三家额度并按任务推荐模型，保存与一键恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
+version: 2.0.0
+argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | review <model> [effort] | advise <task> | quota | rankings | board | task | status | save | restore | doctor]"
 allowed-tools:
   - Bash(python3 ~/.claude/skills/crew/scripts/crew.py *)
   - Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/crew.py *)
@@ -35,7 +35,7 @@ metadata:
 
 # crew
 
-> **English overview.** crew opens another agent CLI (Codex, Antigravity `agy`, Claude Code) in an iTerm2 split pane, each in its own tmux session, so you can watch and steer it live. Members message each other through tmux; the main session can run a three-round anonymous panel that produces a map of agreements and disagreements; `quota` and `advise` read each CLI's remaining quota locally and recommend a model for a task; `save` / `restore` bring the whole group back with its conversations. Requires macOS, iTerm2, tmux, python3 ≥ 3.8 and at least one of the three CLIs. The instructions below are in Chinese; follow them as written and **always reply to the user in the user's own language**. Script output is JSON with Chinese messages; translate when relaying. English README: `README.en.md`.
+> **English overview.** crew opens another agent CLI (Codex, Antigravity `agy`, Claude Code) in an iTerm2 split pane, each in its own tmux session, so you can watch and steer it live. Members message each other through tmux; `review` opens a read-only reviewer next to a conversation and hands it that conversation's transcript, whichever CLI wrote it; `quota` and `advise` read each CLI's remaining quota locally and recommend a model for a task; `save` / `restore` bring the whole group back with its conversations. Requires macOS, iTerm2, tmux, python3 ≥ 3.8 and at least one of the three CLIs. The instructions below are in Chinese; follow them as written and **always reply to the user in the user's own language**. Script output is JSON with Chinese messages; translate when relaying. English README: `README.en.md`.
 
 所有操作都通过一个脚本完成，输出是 JSON（`ok: false` 时看 `error`）：
 
@@ -120,7 +120,7 @@ python3 $CREW read --name design --lines 80
 
 ### 投递方式：不打断用户正在输入的内容
 
-用户可能正在某个窗格的输入框里打字。`send`（以及 panel、`watch --nudge` 发出的消息）按收件方选择投递方式，返回的 `via` 字段说明实际走了哪条：
+用户可能正在某个窗格的输入框里打字。`send`（以及 `watch --nudge` 发出的消息）按收件方选择投递方式，返回的 `via` 字段说明实际走了哪条：
 
 | 收件方 | 方式 | `via` |
 |---|---|---|
@@ -148,49 +148,34 @@ python3 $CREW send --dir ~/Documents/other-project --to server "这边是 app �
 - 点对点只是传话，不改分工和权限：需要用户决定的事仍然经 main 汇总；改动对方模块的代码、配置或线上服务，仍由对方负责人做；涉及接口、约定或要花钱的事，商量完抄送 main 一句结论。
 - 收到别组的请求，先确认是不是对方组的 main 批准过的任务；拿不准就问发件人所在组的 main（`send --dir <它的目录> --to main`）。
 
-## panel：匿名多轮评议
+## review：请另一个 agent 审阅对话
 
-让组员对同一个议题各自表态、互相评议、再自行修正。目的是把分歧看清楚，不是求一致：不投票，不统计人数，少数派立场原样保留。main 默认只主持和汇总，不发表自己的观点（用户要求 main 参评时见下文 `--with-main`）。`panel start / next / reveal` 只有 main 能执行；你是组员时收到这类请求，转告用户到 main 的窗格里发起。
-
-组里先要有参加评议的成员（用 spawn；跨厂商的组合分歧更有信息量）。然后：
+用户觉得当前对话可能有幻觉、想让别的模型挑错时用，例如 `/crew review astra 6.2`、"让 opus 审一下这段对话"、"我怀疑你刚才在编"。审阅者在旁边的窗格里只读地看这段对话，意见写在它自己的窗格，不插手原对话。
 
 ```bash
-python3 $CREW panel start --topic "要不要把版型数据库从 DXF 迁到自定义 JSON？背景见 SPEC.md"
-python3 $CREW panel wait      # 阻塞到全部提交或超时（默认 540 秒）；超时就再跑一次
-python3 $CREW panel next      # 匿名公开立场 -> 第 2 轮互评
-python3 $CREW panel wait
-python3 $CREW panel next      # 匿名公开评议 -> 第 3 轮修正
-python3 $CREW panel wait
-python3 $CREW panel next      # 匿名公开最终立场 -> 进入汇总
-# main 读 board/，写 map.md
-python3 $CREW panel reveal    # 揭晓代号对应的成员和模型
+python3 $CREW review --model gpt-6.2-astra [--effort xhigh] [--focus "用户怀疑的点"] \
+  --main-model <你自己的模型 ID> --main-effort <你自己的 effort>
 ```
 
-- 议题长就写成文件，用 `--topic-file`。`--members a,b,c` 只让部分成员参加（默认除 main 外全部）。`--id` 给评议起名（默认时间戳）；其余子命令默认操作最近一次评议。
-- 三轮分别是：**独立立场**（互相不可见）、**互评**（对每份写最强反对意见和值得借鉴的点）、**修正**（开头写变更说明：因哪条论据改了什么，听了哪些反对仍坚持；不改也行，但要写理由）。脚本负责给每个成员发各轮的指令。
-- 文件在 `<项目>/.crew/panel/<id>/`：`drafts/<成员名>/` 是成员写的原件，`board/<positions|reviews|final>/<代号>.md` 是匿名公开的副本，`panel.json` 里有代号对应表。
-- **main 在 reveal 之前只读 `board/` 和 `topic.md`**，不要读 `drafts/`、`panel.json`，也不要用 `read` 看成员窗格里的正文（确认卡没卡住可以）。`reveal` 在 `map.md` 写好之前会拒绝执行。
-- 有成员一直不提交：先 `read` 看它卡在哪。确定放弃才用 `panel next --force`，它会被移出后续轮次，已公开的内容保留。
-- 等待时优先用 `panel wait`（可放后台运行），不要反复 `status`。
-- **main 也参评**：用户要求 main 也表态时，必须在 `panel start` 时加 `--with-main`，不能中途加入。main 会和组员一起随机分到代号，每轮的任务在命令返回的 `main_task` 里（不会发到窗格），main 自己把文件写到 `drafts/main/`。此时 main 同样受盲写约束：第 1 轮写完自己的立场之前不读任何人的内容；全程不向组员透露自己参评、自己的代号或模型（组员只会看到多了一份匿名立场）。汇总时 map.md 里对自己那份和别人一视同仁，并在末尾注明“主持人同时参评，代号见对应表”，提醒用户留意这一利益冲突。
-- **不要中途改规则**：评议开始后不再加人、不公布任何人的身份或模型。要改参评名单就让所有成员 `/clear`（`tmux send-keys -t <组名>-<成员名> /clear Enter`），把旧评议目录移到 `.crew/archive/`，再重新 `panel start`。
+- 模型照 `models` 输出的 `model` 字段对应（"astra 6.2" 是 `gpt-6.2-astra`），对不上就问，不要猜。`--agent` 可省，脚本按模型名找对应的 CLI。
+- effort 默认 high；用户要的低于 high 时会被提到 high（返回 `effort_raised`，告诉用户）。
+- 默认审阅**调用者自己**的对话：在谁的窗格里收到这个请求，就审谁。用户点名审别的成员时加 `--of <成员名>`。用户说了怀疑哪里，把原话放进 `--focus`。
+- 脚本会：把对话导出到 `<项目>/.crew/review/<审阅者>/transcript.md`（三家 CLI 的记录统一成同一种 Markdown）；在被审 agent 的窗格旁分屏（默认左右分，`--split h` 上下分，`--from <成员>` 换一个窗格分）；在被审 agent 的工作目录里只读启动审阅者；把审阅任务发给它。审阅者默认叫 `review-<被审者>`，和普通成员一样记在 `.crew.json` 里，`save` / `restore` 时一起恢复，恢复后仍是只读。
+- 只读方式（返回的 `readonly`）：Codex 用 read-only 沙箱，写文件和联网的命令会被拦；Claude 用 plan 模式，并禁用 Edit / Write / NotebookEdit 和 ExitPlanMode；agy 用 plan 模式。审阅者执行 `send` 会被拒绝。
+- 启动后告诉用户审阅者的名称、模型和 effort、只读方式。然后**照常继续原来的工作，不要等它，也不要去读它的窗格再据此改口**：采不采纳由用户决定。用户让你看审阅意见时，再用 `read --name <审阅者>`。
+- 用户想让审阅者看后来的进展，直接在审阅者窗格里说"看一下新进展"，它知道怎么读取新增的轮次。
+- 不再需要时：`tmux kill-session -t <组名>-<审阅者>`，再从 `.crew.json` 的 `members` 里删掉。
+- 不在组里的会话（`guest`）也能审阅自己的对话，审阅者以 `review-<CLI 名>` 加入该目录的组。
 
-### 汇总：写 map.md
-
-三轮结束后读 `board/` 下全部文件，写 `<评议目录>/map.md`。全程用代号，不加入 main 自己的立场，不评选赢家：
-
-1. **共识**：最终立场里各方都认同的判断。
-2. **分歧**：每条写明症结（双方到底在哪个前提或事实上不一致）、各方代号和最强论据、什么证据或实验能解决它。
-3. **少数派立场**：只有一两方坚持的观点，连同其最强论据原样保留，不因人少而弱化或省略。
-4. **立场变化**：谁因为哪条论据改了什么；谁听了反对仍然坚持。
-5. **核心问题**：把以上压缩成最需要用户决定或验证的 1 到 3 个问题。
-
-写完运行 `panel reveal`，把代号对应表附在 map.md 末尾，再向用户报告核心问题和 map.md 的路径。
+`python3 $CREW transcript [--of <成员> | --agent <cli> --session-id <ID>] [--from N]`：把一段对话按同样的格式打印到标准输出（不写任何文件），默认是调用者自己的对话。
 
 ### 限制
 
-- 盲写和匿名靠指令约束，不是强制隔离：成员在同一台机器上，技术上能读到别人的草稿和代号表；文风也可能暴露身份。
-- 固定三轮。想对某个分歧再深入，就以那条分歧为议题新开一次评议。
+- 导出里每条工具输出超过 1500 字只留开头和结尾，思考过程不导出（Codex 的推理是加密的，本来就读不到）。需要全文时读原始记录，导出文件开头写了路径。
+- 被审 agent 执行 `/clear` 或换了对话后，审阅者看的仍是原来那段；要审新对话就重开一个审阅者。
+- agy 的记录里没有工作目录，脚本从它的 tmux 窗格或进程读取，都读不到时用组目录（返回的 `cwd_from` 说明来源）。
+- Claude 审阅者：Edit / Write 是禁用的；Bash 里的写命令靠 plan 模式挡，测试中都是模型自己拒绝，权限层一定会拦截这点没有验证。
+- 导出文件包含整段对话和工具输出，放在项目的 `.crew/` 下；项目用 git 时把 `.crew/` 加进 `.gitignore`。
 
 ## advise / quota：按任务和额度选模型
 
@@ -251,6 +236,7 @@ python3 $CREW quota                         # 三家剩余额度（10 分钟缓�
   - 两个探测都在 crew 自己的空目录 `~/.cache/crew/probe` 里运行，首次会自动确认"信任此文件夹"。
   - `CREW_NO_QUOTA=1` 关闭以上全部读取。
 - **排行数据**只由 main 用自己的网页工具读取，脚本不联网。
+- **review** 会读取被审对话在本机的记录（`~/.claude/projects/`、`~/.codex/sessions/`、`~/.gemini/antigravity-cli/brain/`），导出到项目内的 `.crew/review/`，不上传。
 - 写入的文件：项目内 `.crew.json`、`.crew/`、`<组名>-crew.command`；用户目录 `~/.config/crew/`（偏好、排行）和 `~/.cache/crew/`（额度缓存）。
 - Claude Code 里，frontmatter 的 `allowed-tools` 让本 skill 的脚本命令和读取 arena.ai 不必逐次确认；Codex、agy 按各自的权限设置处理。
 
@@ -318,5 +304,5 @@ python3 $CREW save --main-model <你自己的模型 ID> --main-effort <你自己
 - 成员刚 `/clear` 还没说过话就保存，记录的是一个空对话的 ID，恢复时可能找不到对话；让它先回一句话再保存。
 - Codex（0.171 起）的命令由后台守护进程执行，脚本靠 `CODEX_THREAD_ID` 和启动时注入的 `CREW_MEMBER` 标记识别调用方。Codex 组员执行 `/clear` 后，新的会话 ID 要等它下一次用 `send` 发消息时才会记录；保存前让它给任意组员发一条消息。
 - main 是 Codex 且不在 tmux 里时，它的窗口是按工作目录和启动时间推断的；同一目录开着多个不属于本组的 Codex 窗口时可能分屏到错的窗口，用 `whoami` 核对 `tty`。
-- 一个组只有一个 main。脚本从当前目录向上找最近的 `.crew.json`，所以在已有组的目录或其子目录里，另一个不属于该组的会话会被识别为 `guest`（`whoami` 可见）：它不能 `spawn`、`save` 或主持 panel。要在子目录另建一个独立的组，用 `spawn --here`。
+- 一个组只有一个 main。脚本从当前目录向上找最近的 `.crew.json`，所以在已有组的目录或其子目录里，另一个不属于该组的会话会被识别为 `guest`（`whoami` 可见）：它不能 `spawn` 或 `save`（可以 `review` 自己的对话）。要在子目录另建一个独立的组，用 `spawn --here`。
 - 没有"移除成员"命令：关闭某个 agent 用 `tmux kill-session -t <组名>-<成员名>`，再手动把它从 `.crew.json` 的 `members` 里删掉。
