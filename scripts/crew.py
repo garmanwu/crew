@@ -1077,7 +1077,12 @@ def intro_text(state, m, main_reachable):
               % dq(os.path.abspath(__file__)))
         if not main_reachable:
             t += "main 目前不在 tmux 中，收不到消息，它会主动读取你的窗格。"
-    t += "以 [from 名称] 开头的输入来自组员。"
+        t += ("和组员直接对接，不必经 main 转：交接、发现、复现、修法直接发给负责的人；"
+              "需要 main 知道的结论用 --cc main 抄送一句"
+              "（例：send --to review --cc main --summary \"v3 已交复核\" \"……\"）；"
+              "需要用户或 main 决定的事仍先问 main。")
+    t += ("以 [from 名称 时:分] 开头的输入来自组员，时间是发出时间；"
+          "排队晚到的旧消息与更新的消息矛盾时，以更新的为准。")
     if m["agent"] == "agy":
         # registers this agy's language server so messages can skip the input box
         t += ("现在先运行一次：python3 %s whoami，再只回复：%s 就绪。"
@@ -1261,12 +1266,87 @@ def cmd_send(args):
             and tid != me.get("session_id"):
         me["session_id"] = tid
         store(d, state)
-    text = "[from %s]%s %s" % (who, reply, args.message)
+    stamp = time.strftime("%H:%M")
+    text = "[from %s %s]%s %s" % (who, stamp, reply, args.message)
+    ccs = []
+    for name in dict.fromkeys(args.cc):          # keep order, drop repeats
+        c = member(state, name)
+        if not c:
+            die("没有成员 %s（--cc）。现有：%s" % (name, "、".join(x["name"] for x in state["members"])))
+        if c["name"] not in (m["name"], who):
+            ccs.append(c)
     via = deliver(d, state, m, text)
-    done(sent_to=m["name"], sender=who, via=via,
+    summary = " ".join((args.summary or args.message).split())
+    if len(summary) > CC_CHARS:
+        summary = summary[:CC_CHARS - 1] + "…"
+    cc_via = {}
+    for c in ccs:
+        if not alive(c["session"]):
+            cc_via[c["name"]] = "not_in_tmux"
+            continue
+        cc_via[c["name"]] = deliver(d, state, c, "[cc from %s %s → %s] %s"
+                                    % (who, stamp, m["name"], summary))
+    log_message(d, who, m["name"], [k for k, v in cc_via.items() if v != "not_in_tmux"], via,
+                args.summary or args.message)
+    done(sent_to=m["name"], sender=who, via=via, cc=cc_via or None,
          note={"queued": "%s 的输入框里有内容或正在打字，消息已排队，空出来后自动发送"
                          "（最多等 %d 分钟）。" % (m["name"], WAIT_MAX // 60),
-               "left_in_box": "对方正好在打字：消息已放进输入框但没按回车，由对方确认发送。"}.get(via))
+               "left_in_box": "对方正好在打字：消息已放进输入框但没按回车，由对方确认发送。"}.get(via),
+         cc_note=("抄送对象不在 tmux 中，没送到：%s" % "、".join(
+             k for k, v in cc_via.items() if v == "not_in_tmux"))
+         if "not_in_tmux" in cc_via.values() else None)
+
+
+MESSAGES = os.path.join(".crew", "messages.jsonl")
+CC_CHARS = 200
+LOG_KEEP = 2000
+
+
+def log_message(d, sender, to, cc, via, text):
+    """One line per send in <project>/.crew/messages.jsonl, so main can see who told whom
+    what without relaying it. Only the first line of the message, clipped, is kept."""
+    p = os.path.join(d, MESSAGES)
+    head = (text.strip().splitlines() or [""])[0]
+    row = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "from": sender, "to": to,
+           "cc": cc, "via": via, "head": head[:CC_CHARS]}
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if os.path.getsize(p) > LOG_KEEP * 600:  # rarely: keep the newest LOG_KEEP lines
+            with open(p, encoding="utf-8") as f:
+                keep = f.readlines()[-LOG_KEEP:]
+            with open(p, "w", encoding="utf-8") as f:
+                f.writelines(keep)
+    except OSError:
+        pass
+
+
+def load_messages(d, n, name=None):
+    try:
+        with open(os.path.join(d, MESSAGES), encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+    except (OSError, ValueError):
+        return []
+    if name:
+        rows = [r for r in rows if name in (r.get("from"), r.get("to")) or name in (r.get("cc") or [])]
+    return rows[-n:] if n > 0 else rows
+
+
+def message_line(r):
+    cc = (" cc " + ",".join(r["cc"])) if r.get("cc") else ""
+    return "  %s  %s → %s%s：%s" % (r.get("at", "")[11:16], r.get("from"), r.get("to"), cc, r.get("head", ""))
+
+
+def cmd_log(args):
+    d, state = need_state(args)
+    rows = load_messages(d, args.n, args.with_)
+    if not args.text:
+        done(messages=rows)
+        return
+    print("最近 %d 条组内消息%s" % (len(rows), ("（涉及 %s）" % args.with_) if args.with_ else ""))
+    for r in rows:
+        print(message_line(r))
 
 
 TASKS = os.path.join(".crew", "tasks.json")
@@ -1452,6 +1532,9 @@ def live_model(m):
     return ("%s %s" % hits[-1]) if hits else None
 
 
+BOARD_MESSAGES = 5
+
+
 def cmd_board(args):
     d, state = need_state(args)
     tasks = load_tasks(d)
@@ -1477,9 +1560,10 @@ def cmd_board(args):
         b = advise.bottleneck(r["agent"], r["model"], q) if q else None
         r["quota"] = {"remaining": b["remaining"], "label": b["label"],
                       "resets": b.get("resets")} if b else None
+    recent = load_messages(d, BOARD_MESSAGES)
     if not args.text:
         done(group=state["group"], dir=d, members=rows, flow=load_flow(d).get("steps"),
-             quota=q or None)
+             recent_messages=recent or None, quota=q or None)
         return
     print("%s（%s）" % (state["group"], d))
     for r in rows:
@@ -1496,6 +1580,10 @@ def cmd_board(args):
         for i, n in enumerate(r["next"], 1):
             print("  排期 %d：%s" % (i, n))
     print_flow(load_flow(d))
+    if recent:
+        print("\n最近消息（全部用 log 查看）")
+        for r in recent:
+            print(message_line(r))
     if q:
         print("\n剩余额度（本机读取）")
         for a in sorted(q):
@@ -1996,7 +2084,7 @@ def export_transcript(agent, sid, label, start=1, tool_chars=TOOL_CHARS):
             "- 工作目录：%s" % (cwd or "未知"),
             "- 原始记录：%s" % src,
             "- 导出于 %s：%s" % (time.strftime("%Y-%m-%d %H:%M"), span),
-            "- 每轮从一条用户消息开始；以 [from 名称] 开头的用户消息来自其他 agent。"
+            "- 每轮从一条用户消息开始；以 [from 名称 …] 或 [cc from …] 开头的用户消息来自其他 agent。"
             "工具输出超过 %d 字时只保留开头和结尾，全文在原始记录里；思考过程没有导出。" % tool_chars]
     return {"source": src, "cwd": cwd, "turns": n, "text": "\n".join(head) + "\n" + body + "\n"}
 
@@ -2223,9 +2311,19 @@ def main():
     s = sub.add_parser("send", help="message another member")
     s.add_argument("--to", required=True)
     s.add_argument("message")
+    s.add_argument("--cc", action="append", default=[], metavar="NAME",
+                   help="also send NAME a one-line copy (usually main); repeat for several")
+    s.add_argument("--summary", help="the one line the --cc copy carries (default: the message, clipped)")
     s.add_argument("--typed", action="store_true", help=argparse.SUPPRESS)  # 1.4.0, now a no-op
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_send)
+
+    s = sub.add_parser("log", help="recent messages between members (who told whom what)")
+    s.add_argument("--n", type=int, default=20, help="how many, newest last; 0 for all")
+    s.add_argument("--with", dest="with_", metavar="NAME", help="only messages from, to or copied to NAME")
+    s.add_argument("--text", action="store_true", help="readable lines instead of JSON")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_log)
 
     s = sub.add_parser("flush", help=argparse.SUPPRESS)  # detached deliverer of queued messages
     s.add_argument("--to", required=True)

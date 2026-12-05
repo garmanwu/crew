@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0 — 2026-12-04
+
+- Members are meant to talk to each other directly, with main seeing conclusions instead of relaying every message. The spawn intro now says so: hand-offs, findings, reproductions and fixes go straight to the member responsible; conclusions main needs go to it as a one-line copy; decisions that belong to the user or main still go to main first.
+- `send --cc <member>` (repeatable) and `--summary "<one line>"`: after delivering the message, each copied member gets `[cc from <sender> <HH:MM> → <receiver>] <one line>` (the summary, or the message clipped to 200 characters). Copies go through the same route as any message (queue, agentapi or guarded typing). A copied member that is not in tmux is reported as `not_in_tmux` in the result's `cc`; the message itself is still delivered. An unknown name in `--cc` stops before anything is sent.
+- The sender prefix carries the time sent: `[from <sender> <HH:MM>]`. A message that waited in a Codex queue or the outbox can be told apart from newer ones; the intro tells members that the newer message wins when two disagree.
+- Every `send` appends one line to `<project>/.crew/messages.jsonl`: time, sender, receiver, copies, route and the first line of the message (or the summary), at most 200 characters; the file keeps the newest 2000 lines. `log [--n N] [--with <member>] [--text]` prints them; `board` lists the last five.
+
 ## 2.0.0 — 2026-11-29
 
 - Removed the anonymous panel (`panel start / status / wait / next / reveal`) and its docs. `crew panel` is now an unknown command. Existing `.crew/panel/` folders in projects are left untouched; delete them by hand if no longer needed.

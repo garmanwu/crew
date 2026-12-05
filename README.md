@@ -107,7 +107,7 @@ mkdir -p ~/.gemini/config/skills && ln -s ~/.claude/skills/crew ~/.gemini/config
 | 操作 | 结果 |
 |---|---|
 | 新开 agent | 在 main 旁边分屏，进入同一目录，新建 tmux 会话 `<目录名>-<名称>`，带模型和 effort 启动，并告诉它组里有谁、怎么发消息 |
-| 发消息 | 自动带 `[from 发送者]` 前缀。Codex 用 `codex queue`、agy 用 `agentapi` 直接送进对话，不碰输入框；Claude 等对方输入框空了、键盘停了再打字发送，不会插进用户打了一半的内容 |
+| 发消息 | 自动带 `[from 发送者 时:分]` 前缀，晚到的旧消息一眼能认出。成员之间直接对接，`--cc main` 只给 main 抄送一句结论，`log` 和 `board` 里看得到谁跟谁说了什么。Codex 用 `codex queue`、agy 用 `agentapi` 直接送进对话，不碰输入框；Claude 等对方输入框空了、键盘停了再打字发送，不会插进用户打了一半的内容 |
 | 读进展 | 读取对方窗格当前的屏幕内容 |
 | 保存 | 重新读取每个窗格当前的会话 ID，写入 `.crew.json`，生成 `<目录名>-crew.command` |
 | 恢复 | 新开一个 iTerm2 窗口，按原来的分屏顺序恢复每个 agent 的对话；tmux 会话还活着时直接接回去，不重启 |
@@ -124,6 +124,8 @@ python3 $CREW advise --task frontend
 python3 $CREW doctor
 python3 $CREW spawn --name design --agent codex --model gpt-6.2-astra --effort high
 python3 $CREW send --to design "请看一下 SPEC.md 第 3 节"
+python3 $CREW send --to review --cc main --summary "v3 已交复核" "……"   # 直接交接，抄送 main 一句
+python3 $CREW log --text        # 最近的组内消息：谁发给谁、第一行
 python3 $CREW read --name design --lines 80
 python3 $CREW status
 python3 $CREW board --text      # 全组：忙/空闲/离线、现在做什么、排期、工作流程链条、剩余额度；codex 模型被换会标出

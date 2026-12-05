@@ -1,8 +1,8 @@
 ---
 name: crew
 description: Split the current iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session; members message each other, open a read-only reviewer beside a conversation it suspects of hallucinating (cross-CLI: it reads the other agent's transcript and comments in its own pane), read each CLI's remaining quota and recommend a model per task from quota, a leaderboard snapshot and personal preferences, and save and restore the whole group with its conversations. macOS + iTerm2. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, have opus check for hallucinations, which model for frontend, show quota, save or restore the crew. 在 iTerm2 分屏新开 tmux 里的 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，开只读审阅者检查对话里的幻觉（可跨 CLI 读取原对话），读取三家额度并按任务推荐模型，保存与一键恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
-version: 2.0.0
-argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | review <model> [effort] | advise <task> | quota | rankings | board | task | status | save | restore | doctor]"
+version: 2.1.0
+argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | log | review <model> [effort] | advise <task> | quota | rankings | board | task | status | save | restore | doctor]"
 allowed-tools:
   - Bash(python3 ~/.claude/skills/crew/scripts/crew.py *)
   - Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/crew.py *)
@@ -114,7 +114,7 @@ python3 $CREW send --to design "请看一下 SPEC.md 第 3 节，给出修改建
 python3 $CREW read --name design --lines 80
 ```
 
-- `send` 会自动加上 `[from <发送者>]` 前缀，支持多行。
+- `send` 会自动加上 `[from <发送者> <时:分>]` 前缀，支持多行。时间是发出时间：排队的消息可能晚到，收件方据此判断先后，旧消息与更新的消息矛盾时以更新的为准。
 - 发完消息对方需要时间处理；用 `read` 查看结果。还在生成时过一会儿再读，不要连续快速轮询。
 - 给不在 tmux 里的成员发消息会报错（常见于 main 尚未恢复过）。
 
@@ -135,16 +135,29 @@ python3 $CREW read --name design --lines 80
 
 ### 点对点：组员之间直接联系，也可以跨组
 
-任何成员都可以直接给任何成员发消息，不必经 main 转。收到 `[from X]` 的消息，回复就是 `send --to X`。
+任何成员都可以直接给任何成员发消息，不必经 main 转。收到 `[from X …]` 的消息，回复就是 `send --to X`。
+
+**默认这样分工沟通**，main 只看结论，不当传话筒：
+
+- 交接、发现、复现路径、修法、测试结果，直接发给负责的那个成员（例如 coder 出版后直接交 review，review 的意见直接回 coder）。
+- main 需要知道的结论，用 `--cc main` 抄送一句：main 收到 `[cc from coder 17:42 → review] <一句话>`，不收全文。适合：交付物完成、评审通过或不通过、阶段结束、卡住了。
+- 需要用户或 main 决定的事（范围变化、例外、花钱、有风险的操作）仍然先问 main，不靠点对点商量定下来。
+- 消息里写明对象的版本或编号；推翻自己说过的话写“取代 <时:分> 那条”。
 
 ```bash
 # 同组：直接写对方名字
 python3 $CREW send --to review "实现在 src/parser.py，请看边界情况：……"
+# 直接交接，同时给 main 抄送一句结论（--summary 不填时用正文开头）
+python3 $CREW send --to review --cc main --summary "parser v3 已交复核" "v3 在 work/v3，变更见 CHANGES.md：……"
+# 看谁跟谁说了什么（main 用它代替逐条转述）
+python3 $CREW log --text            # 最近 20 条；--with <成员> 只看涉及某人的；--n 0 看全部
 # 跨组：--dir 指向对方组的项目目录（在自己的项目目录里运行，不要先 cd 过去）
 python3 $CREW send --dir ~/Documents/other-project --to server "这边是 app 组的 design：……"
 ```
 
 - 跨组时对方看到的发送者是 `[from <你的组>/<你的名字>]`，后面附一句回复方式（`crew send --dir <你的项目目录> --to <你的名字>`），照着就能回。如果先 `cd` 到对方目录再发，脚本认不出你的组，只能显示 tmux 会话名（如 `app-design`）。
+- 每次 `send` 在 `<项目>/.crew/messages.jsonl` 记一行：时间、发件人、收件人、抄送、投递方式和正文第一行（最多 200 字，有 `--summary` 时记它）。`board --text` 末尾显示最近 5 条，`log` 看更多。全文只在收件方的对话里。
+- 抄送对象不在 tmux 里时，正文照常送达，返回的 `cc` 里该对象标 `not_in_tmux`。
 - 点对点只是传话，不改分工和权限：需要用户决定的事仍然经 main 汇总；改动对方模块的代码、配置或线上服务，仍由对方负责人做；涉及接口、约定或要花钱的事，商量完抄送 main 一句结论。
 - 收到别组的请求，先确认是不是对方组的 main 批准过的任务；拿不准就问发件人所在组的 main（`send --dir <它的目录> --to main`）。
 
@@ -237,7 +250,7 @@ python3 $CREW quota                         # 三家剩余额度（10 分钟缓�
   - `CREW_NO_QUOTA=1` 关闭以上全部读取。
 - **排行数据**只由 main 用自己的网页工具读取，脚本不联网。
 - **review** 会读取被审对话在本机的记录（`~/.claude/projects/`、`~/.codex/sessions/`、`~/.gemini/antigravity-cli/brain/`），导出到项目内的 `.crew/review/`，不上传。
-- 写入的文件：项目内 `.crew.json`、`.crew/`、`<组名>-crew.command`；用户目录 `~/.config/crew/`（偏好、排行）和 `~/.cache/crew/`（额度缓存）。
+- 写入的文件：项目内 `.crew.json`、`.crew/`（含消息记录 `messages.jsonl`，只记每条消息的第一行）、`<组名>-crew.command`；用户目录 `~/.config/crew/`（偏好、排行）和 `~/.cache/crew/`（额度缓存）。
 - Claude Code 里，frontmatter 的 `allowed-tools` 让本 skill 的脚本命令和读取 arena.ai 不必逐次确认；Codex、agy 按各自的权限设置处理。
 
 
@@ -250,7 +263,7 @@ python3 $CREW board --text          # 每个成员：忙/空闲/离线、现在�
 python3 $CREW board --text --dir ~/Documents/other-project   # 看别的组
 ```
 
-「忙/空闲」是从窗格读出来的（是否在生成）；「现在 / 排期」来自各成员自己登记的任务，存在 `<项目>/.crew/tasks.json`。每行还带该成员所用 CLI 的最紧剩余额度（低于 20% 标 ⚠），末尾列出三家全部额度和重置时间（本机时区，读法同 `quota`）；不想读额度加 `--no-quota`。
+末尾还列出最近 5 条组内消息（谁发给谁、第一行）。「忙/空闲」是从窗格读出来的（是否在生成）；「现在 / 排期」来自各成员自己登记的任务，存在 `<项目>/.crew/tasks.json`。每行还带该成员所用 CLI 的最紧剩余额度（低于 20% 标 ⚠），末尾列出三家全部额度和重置时间（本机时区，读法同 `quota`）；不想读额度加 `--no-quota`。
 
 ```bash
 python3 $CREW task --now "重写解析器" --next "补单元测试" --next "性能对比"
