@@ -32,11 +32,17 @@ class CrewTest(unittest.TestCase):
         self.patch(crew.terminal, "cmux_cli", lambda: None)
         self.patch(crew.terminal, "cmux_ready", lambda: False)
         self.patch(crew.terminal, "iterm_running", lambda: False)
+        # nor the CLIs' model lists
+        self.patch(crew, "_options", lambda agent: [])
+        # nor the user's roster
+        self.home = tempfile.TemporaryDirectory()
+        self.patch(crew.roster, "home", lambda: self.home.name)
 
     def tearDown(self):
         for obj, name, old in reversed(self._undo):
             setattr(obj, name, old)
         self.tmp.cleanup()
+        self.home.cleanup()
 
     def patch(self, obj, name, value):
         self._undo.append((obj, name, getattr(obj, name)))
@@ -198,14 +204,6 @@ class Members(CrewTest):
     def names(self):
         return [m["name"] for m in crew.load(self.d)["members"]]
 
-    def test_prune_lists_first_then_drops_with_yes(self):
-        code, r = self.run_json("prune")
-        self.assertEqual((r["offline"], r["removed"]), (["b"], []))
-        self.assertEqual(self.names(), ["main", "a", "b"])
-        code, r = self.run_json("prune", "--yes")
-        self.assertEqual(r["removed"], ["b"])
-        self.assertEqual(self.names(), ["main", "a"])
-
     def test_remove_closes_the_session_and_forgets_tasks(self):
         crew.store_tasks(self.d, {"a": {"now": "x", "next": []}})
         code, r = self.run_json("remove", "a")
@@ -218,7 +216,6 @@ class Members(CrewTest):
         self.assertEqual(self.run_json("remove", "main")[0], 1)
         self.who = "a"
         self.assertEqual(self.run_json("remove", "b")[0], 1)
-        self.assertEqual(self.run_json("prune", "--yes")[0], 1)
 
 
 class GitExclude(CrewTest):

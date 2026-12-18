@@ -22,6 +22,7 @@ import time
 import uuid
 
 import advise
+import roster
 import snapshot
 import terminal
 
@@ -95,11 +96,16 @@ def load(d):
 
 
 def store(d, state):
+    try:
+        state["id"] = roster.group_id(d, state)  # names the group in the roster
+    except Exception:  # the roster is a record on the side: it never stops a command
+        pass
     p = os.path.join(d, STATE)
     with open(p + ".tmp", "w") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
         f.write("\n")
     os.replace(p + ".tmp", p)
+    note_roster(d, state)
 
 
 def group_name(d):
@@ -191,6 +197,15 @@ def trust_key(text):
     return "Enter" if at[-1] == ok[-1] else "Up" if ok[-1] < at[-1] else "Down"
 
 
+SPLASH_SECS = 20
+
+
+def splash(text):
+    """Codex's opening screen: its logo drawn in braille above an input box. The trust
+    question comes after it, seconds later on a slow start, so it is not "ready"."""
+    return sum("\u2800" <= c <= "\u28ff" for c in text) >= 40
+
+
 def wait_ready(session, timeout=60):
     """Wait until the agent's screen settles; accept a trust-folder dialog, put off an
     update offer (its default choice is to update). Any other question is the user's to
@@ -213,7 +228,8 @@ def wait_ready(session, timeout=60):
             keys(session, "Escape")
             prev, stable = None, 0
             continue
-        if cur.strip() and cur == prev and "Waiting for startup" not in cur:
+        if cur.strip() and cur == prev and "Waiting for startup" not in cur \
+                and not (splash(cur) and time.time() - t0 < SPLASH_SECS):
             stable += 1
             if stable >= 2:
                 return "dialog" if CHOICE.search(cur) else "ready"
@@ -846,18 +862,21 @@ def codex_mcp_servers(cwd=None):
 
 def agy_catalog():
     """{family: {"label":..., "efforts":[...]}} in the CLI's own order."""
-    rc, out = run("agy", "models")
     fams = {}
-    for line in out.splitlines():
-        if "\t" not in line:
-            continue
-        mid, label = line.split("\t", 1)
-        hit = EFFORT_SUFFIX.search(mid)
-        if not hit:
-            continue
-        fam = fams.setdefault(mid[:hit.start()],
-                              {"label": re.sub(r"\s*\(.*\)$", "", label), "efforts": []})
-        fam["efforts"].append(hit.group(1))
+    for _ in range(2):          # the CLI fetches the list online and now and then prints none
+        rc, out = run("agy", "models")
+        for line in out.splitlines():
+            if "\t" not in line:
+                continue
+            mid, label = line.split("\t", 1)
+            hit = EFFORT_SUFFIX.search(mid)
+            if not hit:
+                continue
+            fam = fams.setdefault(mid[:hit.start()],
+                                  {"label": re.sub(r"\s*\(.*\)$", "", label), "efforts": []})
+            fam["efforts"].append(hit.group(1))
+        if fams:
+            break
     return fams
 
 
@@ -976,22 +995,54 @@ def installed(agent):
     return shutil.which(agent) is not None
 
 
-def all_options():
-    """Every model crew can start, in each CLI's own order."""
+def all_options(only=None):
+    """Every model crew can start, in each CLI's own order (`only`: those of one CLI)."""
+    return [o for a in ((only,) if only else ("codex", "agy", "claude")) for o in _options(a)]
+
+
+def _options(agent):
     rows = []
-    if installed("codex"):
+    if agent == "codex" and installed("codex"):
         for x in codex_catalog():
             rows.append({"agent": "codex", "model": x["slug"], "label": x["display_name"],
                          "efforts": [e["effort"] for e in x.get("supported_reasoning_levels", [])]})
-    if installed("agy"):
+    if agent == "agy" and installed("agy"):
         for fam, info in agy_catalog().items():
             rows.append({"agent": "agy", "model": fam, "label": info["label"],
                          "efforts": info["efforts"]})
-    if installed("claude"):
+    if agent == "claude" and installed("claude"):
         for mid, label in claude_models():
             rows.append({"agent": "claude", "model": mid, "label": label,
                          "efforts": CLAUDE_EFFORTS})
     return rows
+
+
+def by_family(agent, model, opts=None):
+    """A model named by its family alone ('astra', 'neon', 'agy/neon') means the newest
+    version its CLI lists. None when nothing fits; refuses a name that fits several."""
+    opts = all_options(agent) if opts is None else [o for o in opts if not agent or o["agent"] == agent]
+    hits = advise.fitting(model, opts)
+    kinds = sorted({"%s 的 %s" % (o["agent"], advise.family(o["model"])) for o in hits})
+    if len(kinds) > 1:
+        die("“%s”对得上不止一个系列：%s。说具体些，或用 --agent 指定。" % (model, "、".join(kinds)))
+    return hits[0] if hits else None
+
+
+def member_model(agent, model, effort):
+    """The model a new member starts with. A family name alone ('astra') is the newest
+    version its CLI lists; agy models and efforts are checked against its own list."""
+    opts = all_options(agent)
+    model = split_agy(model)[0] if agent == "agy" else model
+    if model not in [o["model"] for o in opts]:
+        hit = by_family(agent, model, opts)
+        model = hit["model"] if hit else model
+    if agent == "agy":
+        fams = {o["model"]: o for o in opts}
+        if model not in fams:
+            die("agy 没有模型 %s。可选：%s" % (model, "、".join(fams)))
+        if effort not in fams[model]["efforts"]:
+            die("%s 不支持 effort %s。可选：%s" % (model, effort, "、".join(fams[model]["efforts"])))
+    return model
 
 
 def menu_options():
@@ -1022,65 +1073,16 @@ def cmd_quota(args):
 
 
 def cmd_advise(args):
-    opts = [dict(o, effort=args.effort) for o in (all_options() if args.all else menu_options())]
-    agents = sorted({o["agent"] for o in opts})
-    q = advise.quota(agents, installed=installed)
+    every = all_options()
+    opts = every if args.all else advise.shortlist(args.task, menu_options(), every)
+    opts = [dict(o, effort=args.effort) for o in opts]
+    q = advise.quota(sorted({o["agent"] for o in opts}), installed=installed)
     res = advise.advise(args.task, opts, q)
     if "error" in res:
         die(res["error"])
     if not args.verbose:
         res["candidates"] = res["candidates"][:args.top]
     done(**res)
-
-
-RANKINGS_SCHEMA = {
-    "source": "https://arena.ai/leaderboard",
-    "fetched": "YYYY-MM-DD",
-    "categories": {"webdev": [{"name": "Model Name (Effort)", "rank": 1, "score": 1800,
-                               "cost": 2.5}]}}
-
-
-def cmd_rankings(args):
-    if args.action == "import":
-        try:
-            with open(args.file) as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            die("读不了 %s：%s" % (args.file, e))
-        errs = advise.validate_rankings(data)
-        if errs:
-            die("格式不对：" + "；".join(errs[:8]))
-        advise.write_json(advise.RANKINGS, data)
-    if args.action == "show":
-        data = advise.load_rankings()
-        if not data:
-            die("还没有排行数据（%s）。先按 SKILL.md 的步骤从 arena.ai 读取并 rankings import。"
-                % advise.RANKINGS)
-        menu = menu_options()
-        cats = [args.file] if args.file else list(data["categories"])
-        out = {}
-        for c in cats:
-            rows = sorted(data["categories"].get(c) or [], key=lambda r: r.get("rank") or 999)
-            for r in rows:
-                r["in_menu"] = None
-            for o in menu:
-                e = advise.match_entry(rows, o["agent"], o["model"], None, advise.all_rows(data))
-                if e:   # every effort variant of the newest matching version
-                    base = advise.split_variant(e["name"])[0]
-                    for r in rows:
-                        if advise.split_variant(r["name"])[0] == base:
-                            r["in_menu"] = "%s/%s" % (o["agent"], o["model"])
-            out[c] = rows
-        st = advise.rankings_status()
-        done(fetched=st.get("fetched"), age_days=st.get("age_days"), stale=st["stale"],
-             source=data.get("source"), note=data.get("note"), categories=out)
-        return
-    st = advise.rankings_status()
-    roles = advise.load_roles()
-    wanted = sorted({c for t in roles["tasks"].values() for c in t.get("arena") or []})
-    done(rankings=st, categories_used_by_tasks=wanted,
-         missing=[c for c in wanted if c not in (st.get("categories") or {})],
-         schema=RANKINGS_SCHEMA if (args.action == "schema" or st["stale"]) else None)
 
 
 def cmd_doctor(args):
@@ -1124,16 +1126,12 @@ def cmd_doctor(args):
         add("%s 额度" % a, bool(v["pools"]) or None,
             "%s %s" % (v["note"], "；".join("%s %.0f%%" % (p["label"], p["remaining"])
                                             for p in v["pools"])))
-    st = advise.rankings_status()
-    add("排行榜", st["present"] and not st["stale"],
-        "未导入（%s）" % st["path"] if not st["present"]
-        else "抓取于 %s，%s 天前%s" % (st["fetched"], st["age_days"], "，已过期" if st["stale"] else ""))
     roles = advise.load_roles()
     add("个人分工配置", True, roles["user_file"] + ("" if roles["user_present"] else "（未创建，使用默认）"))
     done(checks=checks, failed=[c["check"] for c in checks if c["ok"] is False])
 
 
-def intro_text(state, m, main_reachable):
+def intro_text(state, m, main_reachable, hand=""):
     others = "、".join("%s(%s)" % (x["name"], x["agent"])
                        for x in state["members"] if x["name"] != m["name"])
     t = ("[crew] 你是协作组「%s」的 agent，名称 %s。组员：%s。"
@@ -1155,10 +1153,14 @@ def intro_text(state, m, main_reachable):
     if m["agent"] == "claude" and not m.get("review") and terminal.cmux_ready():
         t += ("输入框被占用时，组员消息会改由 cmux 送达（标着 cmux agent message、来自 crew，"
               "正文仍以 [from …] 开头），同样当作组员消息处理。")
-    if m["agent"] == "agy":
+    t += hand
+    whoami = "python3 %s whoami" % dq(os.path.abspath(__file__))
+    if "交接卡 " in hand:  # there is a card to read first
+        t += ("现在%s读完交接卡，然后回复「%s 就绪」，并用一两句话说出你理解的职责和下一步。先不要动手做。"
+              % ("先运行一次：%s，再" % whoami if m["agent"] == "agy" else "", m["name"]))
+    elif m["agent"] == "agy":
         # registers this agy's language server so messages can skip the input box
-        t += ("现在先运行一次：python3 %s whoami，再只回复：%s 就绪。"
-              % (dq(os.path.abspath(__file__)), m["name"]))
+        t += "现在先运行一次：%s，再只回复：%s 就绪。" % (whoami, m["name"])
     else:
         t += "现在只需回复：%s 就绪。" % m["name"]
     return t
@@ -1198,12 +1200,17 @@ def open_group(args, allow_guest=False):
     return d, state, who, who_sess, who_tty
 
 
-def new_session(state, name):
-    """tmux session name for a new member `name`; refuses taken or invalid names."""
+def new_session(state, name, back=False):
+    """tmux session name for a new member `name`; refuses taken or invalid names. `back`:
+    the name belongs to a member that left and is being brought back."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
         die("名称只能用小写字母、数字和连字符：" + name)
-    if member(state, name) or cloud_member(state, name):
+    if member(state, name):
         die("组里已有名为 %s 的 agent。" % name)
+    gone = None if back else retired_member(state, name)
+    if gone:
+        die("%s 是 %s 离开的成员，记录还在。让新成员接它的活用 rehire %s；要一个无关的新成员就换个名称，"
+            "或先 remove %s --forget 删掉旧记录。" % (name, gone.get("left", "之前"), name, name))
     session = state["group"] + "-" + name
     if alive(session):
         die("tmux 会话 %s 已存在（不在本组记录里）。先确认它是什么，再 tmux kill-session -t %s。"
@@ -1258,19 +1265,13 @@ def quota_warning(agent, model):
     return None
 
 
-def cmd_spawn(args):
+def cmd_spawn(args, back=False):
     d, state, who, who_sess, who_tty = open_group(args)
     name = args.name
-    session = new_session(state, name)
+    old = retired_member(state, name) if back else None
+    session = new_session(state, name, back=back)
 
-    model, effort = args.model, args.effort
-    if args.agent == "agy":
-        model = split_agy(model)[0]
-        fams = agy_catalog()
-        if model not in fams:
-            die("agy 没有模型 %s。可选：%s" % (model, "、".join(fams)))
-        if effort not in fams[model]["efforts"]:
-            die("%s 不支持 effort %s。可选：%s" % (model, effort, "、".join(fams[model]["efforts"])))
+    model, effort = member_model(args.agent, args.model, args.effort), args.effort
 
     # default layout: 1st agent right of main, 2nd under the 1st, 3rd under main,
     # later ones to the right of earlier agents
@@ -1296,6 +1297,9 @@ def cmd_spawn(args):
     m = {"name": name, "agent": args.agent, "model": model, "effort": effort,
          "session_id": str(uuid.uuid4()) if args.agent == "claude" else None,
          "session": session, "split": {"from": src, "dir": direction}}
+    role = getattr(args, "role", None) or (old or {}).get("role")
+    if role:
+        m["role"] = clip_line(role, 80)
     mcp_note = None
     if args.agent == "codex":
         m["sandbox"] = args.sandbox
@@ -1313,9 +1317,20 @@ def cmd_spawn(args):
                         % ("（已放行：%s）" % "、".join(m["mcp_approve"]) if m.get("mcp_approve") else ""))
     elif args.mcp_approve:
         die("--mcp-approve 只用于 codex 组员。")
-    intro = intro_text(state, m, alive(member(state, "main")["session"]))
+    hand, came = "", None
+    if old:
+        state["retired"].remove(old)
+        m["previous"] = (old.get("previous") or []) + [
+            {k: old.get(k) for k in ("agent", "model", "effort", "session_id", "left", "why", "archive")}]
+        if old.get("card"):
+            m["card"] = old["card"]  # its predecessor's, until it writes its own
+        hand = handover(d, name, old)
+        came = {"from": "%s %s" % (old["agent"], old.get("model") or ""), "left": old.get("left"),
+                "card": card_file(d, name) if os.path.exists(card_file(d, name)) else None}
+    intro = intro_text(state, m, alive(member(state, "main")["session"]), hand)
     tty, status, argv = launch(d, state, m, src_tty, direction, intro)
     done(name=name, session=session, tty=tty, status=status, command=" ".join(argv),
+         rehired=came, role=m.get("role"),
          session_id=m["session_id"], state_file=os.path.join(d, STATE),
          quota_warning=quota_warning(args.agent, model), mcp_note=mcp_note,
          note=None if status == "ready" else "agent 未就绪：用 read 查看窗格内容并处理。")
@@ -1349,12 +1364,9 @@ def cmd_send(args):
             who = sess
     if (member(state, who) or {}).get("review"):
         die("你是只读审阅者，不能给其他 agent 发消息。把意见写在自己的窗格里，由用户决定是否转达。")
-    if cloud_member(state, args.to):
-        return send_cloud(d, cloud_member(state, args.to), who, args)
     m = member(state, args.to)
     if not m:
-        die("没有成员 %s。现有：%s" % (args.to, "、".join(
-            x["name"] for x in state["members"] + (state.get("cloud") or []))))
+        die("没有成员 %s。现有：%s" % (args.to, "、".join(x["name"] for x in state["members"])))
     if m["name"] == who:
         die("不能给自己发消息。")
     # main usually runs outside tmux (until a restore): its mail waits in an inbox
@@ -1820,7 +1832,8 @@ def cmd_board(args):
     recent = load_messages(d, BOARD_MESSAGES)
     if not args.text:
         done(group=state["group"], dir=d, members=rows, flow=load_flow(d).get("steps"),
-             cloud=state.get("cloud") or None, recent_messages=recent or None, quota=q or None)
+             retired=[x["name"] for x in state.get("retired") or []] or None,
+             recent_messages=recent or None, quota=q or None)
         return
     # Markdown: members table, then the workflow chain, recent messages, quota table.
     # Agents relay it as is, so it renders as tables in their chat.
@@ -1844,12 +1857,9 @@ def cmd_board(args):
         if r["model_changed"]:
             swapped.append("⚠ %s 的模型被换了：配置 %s，窗格里是 %s"
                            % (r["name"], r["model"], r["live_model"]))
-    for c in state.get("cloud") or []:
-        print("| %s |" % " | ".join(cell(x) for x in (
-            c["name"], "云端", "claude · %s" % (c.get("model") or "默认"), "", c["task"], "",
-            c["started"])))
-    for c in state.get("cloud") or []:
-        print("\n☁ %s 的进度在 %s" % (c["name"], c["url"]))
+    if state.get("retired"):
+        print("\n已离开：%s（roster --text 查看；rehire <名称> 让新成员接手）"
+              % "、".join(x["name"] for x in state["retired"]))
     for s in swapped:
         print("\n" + s)
     unread = inbox_unread(d)
@@ -1904,13 +1914,25 @@ def refresh_ids(state, who):
     return changes
 
 
-def drop_members(d, state, names):
-    """Close each member's tmux session if it is still open and forget it: .crew.json,
-    its task line, its queued messages. Returns {name: closed_a_live_session}."""
+def drop_members(d, state, names, why="removed", keep=True):
+    """Close each member's tmux session if it is still open and take it out of the group,
+    with its task line and queued messages. Its record stays, in the group's "retired"
+    list, with its conversation archived in the roster's store; keep=False leaves no
+    trace. Returns {name: closed_a_live_session}."""
     tasks, out = load_tasks(d), {}
     for name in names:
         m = member(state, name)
         live = alive(m["session"])
+        if keep:
+            try:
+                path = archive_member(d, state, m)
+            except Exception:  # an archive that cannot be made must not keep a member in
+                path = None
+            state.setdefault("retired", []).append(dict(
+                m, session_id=member_session_id(m), left=time.strftime("%Y-%m-%d %H:%M"),
+                why=why, archive=path))
+        elif state.get("id"):
+            roster.drop_kept(state["id"], name)
         if live:
             tmux("kill-session", "-t", "=" + m["session"])
         state["members"].remove(m)
@@ -1934,34 +1956,27 @@ def need_main(state, what):
 def cmd_remove(args):
     d, state = need_state(args)
     need_main(state, "移除成员")
-    c = cloud_member(state, args.name)
-    if c:
-        state["cloud"].remove(c)
+    gone = retired_member(state, args.name)
+    if gone:
+        if not args.forget:
+            die("%s 已经离开了（%s），记录还在通讯录里。要连同交接卡和归档彻底删除，加 --forget。"
+                % (args.name, gone.get("left", "之前")))
+        state["retired"].remove(gone)
+        if state.get("id"):
+            roster.drop_kept(state["id"], args.name)
         store(d, state)
-        done(removed=c["name"], note="只从组里去掉了。云端会话还在，归档或删除在 %s。" % c["url"])
+        done(forgotten=args.name)
         return
     m = member(state, args.name)
     if not m:
         die("没有成员 %s。现有：%s" % (args.name, "、".join(x["name"] for x in state["members"])))
     if m["name"] == "main":
         die("不能移除 main。不要这个组了就删掉 %s 和 .crew/。" % STATE)
-    closed = drop_members(d, state, [m["name"]])
+    closed = drop_members(d, state, [m["name"]], keep=not args.forget)
+    rec = retired_member(state, m["name"]) or {}
     done(removed=m["name"], closed_session=closed[m["name"]],
-         left=[x["name"] for x in state["members"]])
-
-
-def cmd_prune(args):
-    d, state = need_state(args)
-    need_main(state, "清理成员")
-    gone = [x["name"] for x in state["members"] if x["name"] != "main" and not alive(x["session"])]
-    if not gone or not args.yes:
-        done(offline=gone, removed=[],
-             note=("没有不在 tmux 里的成员。" if not gone else
-                   "这些成员的 tmux 会话已不存在。确认不要了，加 --yes 删除。重启电脑后所有成员都会"
-                   "显示为不在，那时应先 restore 恢复，而不是 prune。"))
-        return
-    drop_members(d, state, gone)
-    done(offline=gone, removed=gone, left=[x["name"] for x in state["members"]])
+         left=[x["name"] for x in state["members"]], archive=rec.get("archive"),
+         kept=None if args.forget else "记录留在通讯录里；以后 rehire %s 可以让新成员接手。" % m["name"])
 
 
 def cmd_status(args):
@@ -2511,6 +2526,9 @@ def pick_model(agent, model):
         die("模型 %s 在 %s 里都有，用 --agent 指定。" % (model, "、".join(kinds)))
     if hits:
         return hits[0]["agent"], hits[0]["model"], hits[0]["efforts"]
+    near = by_family(agent, model, opts)              # 'astra' → the newest astra
+    if near:
+        return near["agent"], near["model"], near["efforts"]
     if agent in ("claude", "codex"):  # a full id outside the menu, e.g. claude-opus-5-5
         return agent, model, None
     die("不认识模型 %s。可选：%s（models --all 列出全部）。"
@@ -2537,7 +2555,8 @@ def review_effort(asked, efforts):
 
 def free_name(state, base):
     name, k = base, 2
-    while member(state, name) or alive(state["group"] + "-" + name):
+    while member(state, name) or retired_member(state, name) \
+            or alive(state["group"] + "-" + name):
         name, k = "%s-%d" % (base, k), k + 1
     return name
 
@@ -3013,131 +3032,408 @@ def cmd_changes(args):
          else "这段时间里项目文件没有变化。")
 
 
-# ---------- cloud: Claude Code sessions that run on Anthropic's machines ----------
-# Not members: no pane, no tmux session. `claude --cloud` starts one, `claude -p --cloud
-# <id>` adds a message. The CLI cannot read one back.
+# ---------- roster: who there is and has been; cards, leaving and coming back ----------
+# See roster.py. A member that leaves is not deleted: its record moves to the group's
+# "retired" list with what it left behind. A handover card is written by the member
+# itself, while it still has the conversation in its head.
 
-CLOUD_RULES = ("\n\n[crew] 你是协作组「%s」的云端成员 %s，联系不上其他组员，也看不到他们本机的改动。"
-               "结论写在最后一条消息里：做了什么、怎么验证的、还有什么没做。改了文件就在同一条消息里"
-               "附上完整的 git diff。除非上面明确要求，不要推送、不要开 PR。")
-CLOUD_READ = ("crew 读不到云端的进度和结果。main 是 Claude 且有 claude-code-remote 的 list_events "
-              "工具时，用 session_id 读取；没有就请用户打开 url 看。")
-
-
-def cloud_plan(d):
-    """What starting a cloud session from d would send, for the user to approve."""
-    rc, top = run("git", "-C", d, "rev-parse", "--show-toplevel")
-    if rc != 0 or run("git", "-C", d, "rev-parse", "--verify", "-q", "HEAD")[0] != 0:
-        die("云端成员需要一个至少有一次提交的 git 仓库，%s 不是。" % d)
-
-    def git(*argv):
-        return run("git", "-C", top, *argv)[1]
-    remote = re.sub(r"//[^/@]*@", "//", git("remote", "get-url", "origin"))
-    github = bool(re.search(r"github\.com[:/]", remote))
-    rows = git("status", "--porcelain").splitlines()
-    plan = {"repository": top, "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
-            "remote": remote or None,
-            "head_is_pushed": bool(git("branch", "-r", "--contains", "HEAD")) if remote else None,
-            "uncommitted_files": sum(not r.startswith("??") for r in rows),
-            "untracked_files": sum(r.startswith("??") for r in rows)}
-    upload = ("把整个本地仓库打包上传到 Anthropic：所有分支的历史，加上已跟踪文件的未提交改动。"
-              "未跟踪的文件不上传")
-    plan["what_is_sent"] = (
-        "云端从 GitHub 克隆当前分支，没推送的内容看不到；如果 Claude 没有这个仓库的 GitHub 权限，"
-        "就改为" + upload if github else upload)
-    return plan
+CARDS = os.path.join(".crew", "cards")
+CARD_HEADS = ("已定的结论", "当前进度", "关键文件", "未决问题", "踩过的坑")
+CARD_HINTS = ("<一句话>", "<每条一行", "<做完了什么", "<路径 + 一句话", "<等谁决定", "<试过但不行",
+              "不准确就改）")
+CARD_MIN, CARD_LONG = 200, 6000
+CARD_WAIT = 6  # minutes
 
 
-def start_cloud(d, name, model, task, timeout=120):
-    """Run `claude --cloud` (it insists on a terminal) in a throwaway tmux session.
-    Returns (session id, url, what the CLI printed)."""
-    box = "%s-cloud-%s" % (load(d)["group"], name)
-    if alive(box):
-        die("tmux 会话 %s 已存在，可能上次启动还没结束。" % box)
-    path = os.path.join(d, ".crew", "cloud-%s.txt" % name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write(task)
-    cmd = "unset -m 'CMUX_*'; claude %s--cloud \"$(<%s)\"; echo CREW_RC=$?; sleep 30" % (
-        "--model %s " % shlex.quote(model) if model else "", shlex.quote(path))
-    rc, out = tmux("new-session", "-d", "-s", box, "-x", "200", "-y", "50", "-c", d,
-                   "/bin/zsh", "-lic", cmd)
-    if rc != 0:
-        die("tmux 会话启动失败：%s" % out)
-    until, presses, text = time.time() + timeout, 0, ""
+def gid_of(d, state):
+    if not state.get("id"):
+        try:
+            state["id"] = roster.group_id(d, state)
+        except roster.Error as e:
+            die(str(e))
+    return state["id"]
+
+
+def note_roster(d, state):
+    """Mirror the group into the roster. The roster is a record on the side: it must
+    never fail the command that changed a group."""
     try:
-        while time.time() < until:
-            time.sleep(1)
-            rc, now = tmux("capture-pane", "-p", "-J", "-t", "=%s:" % box)
-            if rc != 0:
-                break
-            text = now
-            if re.search(r"trust (this folder|the contents|this directory|the files)", text, re.I):
-                if presses >= 4:
-                    break
-                keys(box, trust_key(text))
-                presses += 1
-                continue
-            end = re.search(r"^CREW_RC=(\d+)", text, re.M)
-            if end:
-                sid = re.search(r"\bsession_[0-9A-Za-z]+", text)
-                said = [l.strip() for l in text[:end.start()].splitlines() if l.strip()]
-                if end.group(1) == "0" and sid:
-                    return sid.group(0), "https://claude.ai/code/" + sid.group(0), said
-                die("云端会话没有建成：%s" % " / ".join(said[-8:]))
-    finally:
-        if alive(box):
-            tmux("kill-session", "-t", "=" + box)
-        os.unlink(path)
-    die("claude --cloud 没有给出会话（先到 claude.ai/code 看看是否已经建了）。最后的屏幕：%s"
-        % " / ".join(l.strip() for l in text.splitlines() if l.strip())[-600:])
+        roster.sync(d, state)
+    except Exception:
+        pass
 
 
-def cmd_cloud(args):
+def open_sessions():
+    rc, out = tmux("list-sessions", "-F", "#{session_name}")
+    return set(out.splitlines()) if rc == 0 else set()
+
+
+def main_running(m):
+    try:
+        return bool(m.get("session_id") and session_running(m["agent"], m["session_id"]))
+    except Exception:
+        return False
+
+
+def roster_view():
+    open_now = open_sessions()
+    return roster.view(roster.load(), lambda s: s in open_now, main_running,
+                       lambda m: bool(transcript_file(m["agent"], m.get("session_id"))))
+
+
+def roster_delete(gid, name=None):
+    """Delete from the roster what is not running, see roster.delete."""
+    open_now = open_sessions()
+    return roster.delete(gid, name, lambda g, m: os.path.isdir(g["dir"]) and (
+        m["session"] in open_now or (m["name"] == "main" and main_running(m))))
+
+
+def retired_member(state, name):
+    return next((m for m in state.get("retired") or [] if m["name"] == name), None)
+
+
+def archive_all():
+    """Export every conversation on record that its CLI still holds, unless the export
+    on file is already newer than the log. The CLIs delete old logs on their own
+    schedule (Claude Code after 30 days by default); the exports stay."""
+    new, same, gone, failed = [], 0, 0, []
+    for g, m in roster.everyone():
+        sid = m.get("session_id")
+        src = transcript_file(m["agent"], sid) if sid else None
+        if not src:
+            gone += bool(sid)
+            continue
+        dst = roster.archive_path(g["id"], m["name"], sid)
+        if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+            same += 1
+            continue
+        try:
+            x = export_transcript(m["agent"], sid, "%s（%s，组 %s）" % (m["name"], m["agent"], g.get("name")))
+            roster.keep(g["id"], m["name"])
+            with open(dst + ".tmp", "w", encoding="utf-8") as f:
+                f.write(x["text"])
+            os.replace(dst + ".tmp", dst)
+            new.append("%s/%s" % (g.get("name"), m["name"]))
+        except Exception as e:
+            failed.append("%s/%s：%s" % (g.get("name"), m["name"], e))
+    return {"exported": new, "already_current": same, "log_gone": gone, "failed": failed or None,
+            "into": os.path.join(roster.home(), roster.KEEP)}
+
+
+def cmd_roster(args):
+    here = find_dir(os.getcwd())
+    mine = load(here)
+    try:
+        if args.restore:
+            done(**roster.restore(args.restore))
+            return
+        if args.forget:
+            key, _, name = args.forget.partition("/") if not os.path.isdir(os.path.expanduser(args.forget)) \
+                else (args.forget, "", "")
+            hits = roster.find(key)
+            if len(hits) != 1:
+                die("通讯录里%s「%s」。%s" % (
+                    "没有组" if not hits else "有 %d 个组叫" % len(hits), key,
+                    "用 id 指明：" + "、".join("%s（%s）" % (g["id"], g["dir"]) for g in hits)
+                    if hits else "运行 roster --text 查看。"))
+            g = hits[0]
+            r = roster_delete(g["id"], name or None)
+            done(forgotten=r["deleted"], group=g["name"], still_running=r["running"] or None, trash=r["id"],
+                 note=("在线的成员不能从通讯录删除。" if not r["id"] else
+                       "交接卡和对话备份进了回收站，保留 %d 天；恢复用 roster --restore %s。项目里的文件没有动。"
+                       % (roster.TRASH_DAYS, r["id"])))
+            return
+        added = []
+        for d in roster.scan(args.scan or []):
+            try:
+                st = load(d)
+                roster.sync(d, st)
+                added.append({"group": st["group"], "dir": d, "members": len(st["members"])})
+            except (ValueError, KeyError, TypeError):
+                added.append({"dir": d, "error": "组文件读不了"})
+        if mine and not args.scan:
+            roster.sync(here, mine)
+        saved = archive_all() if args.archive else None
+        groups = roster_view()
+    except roster.Error as e:
+        die(str(e))
+    if args.text:
+        print(roster.text(groups) if groups else "通讯录是空的。在项目里开过成员后会自动登记；"
+              "已有的组用 roster --scan <目录> 补登。")
+        return
+    done(roster=os.path.join(roster.home(), roster.FILE),
+         scanned=added if args.scan else None, archived=saved, trash=roster.trash() or None,
+         groups=groups)
+
+
+def cmd_role(args):
     d, state = need_state(args)
-    if not args.name:
-        done(cloud=state.get("cloud") or [], how_to_read=CLOUD_READ if state.get("cloud") else None)
-        return
-    need_main(state, "开云端成员")
-    if not args.task:
-        die("写上要交给它的任务：cloud <名称> \"<任务>\"。")
-    new_session(state, args.name)  # same naming rules, and no clash with a member
-    if not installed("claude"):
-        die("云端成员需要本机装有 claude 并登录 claude.ai 账号。")
-    plan = cloud_plan(d)
-    if not args.yes:
-        done(needs_confirmation=True, plan=plan,
-             note="还没有启动。把 what_is_sent、仓库和没推送、没提交的情况告诉用户；"
-                  "它计入用户的 Claude 用量。用户同意后加 --yes 再运行一次。")
-        return
-    sid, url, said = start_cloud(d, args.name, args.model,
-                                 args.task + CLOUD_RULES % (state["group"], args.name))
-    c = {"name": args.name, "agent": "claude", "model": args.model, "session_id": sid, "url": url,
-         "started": time.strftime("%Y-%m-%d %H:%M"), "task": clip_line(args.task, 200)}
-    state = load(d)
-    state.setdefault("cloud", []).append(c)
-    store(d, state)
-    log_message(d, "main", args.name, [], "cloud", args.task)
-    done(**c, cli_output=said, how_to_read=CLOUD_READ)
+    who = caller(state, state["group"])[0]
+    name = args.for_ or who
+    if args.for_ and who != "main":
+        die("只有 main 能替别人写职责；写自己的不要加 --for。")
+    m = member(state, name)
+    if not m:
+        die("没有成员 %s。现有：%s" % (name, "、".join(x["name"] for x in state["members"])))
+    if args.text is not None:
+        m["role"] = clip_line(args.text, 80)
+        store(d, state)
+    done(member=name, role=m.get("role"))
 
 
-def cloud_member(state, name):
-    return next((c for c in state.get("cloud") or [] if c["name"] == name), None)
+def card_file(d, name):
+    return os.path.join(d, CARDS, name + ".md")
 
 
-def send_cloud(d, c, who, args):
-    if args.cc:
-        die("发给云端成员时不能用 --cc。")
-    rc, out = run("claude", "-p", "--cloud", c["session_id"], "--output-format", "json",
-                  stdin="[from %s %s] %s" % (who, time.strftime("%H:%M"), args.message))
+def card_guide(d, m):
+    return ("把交接卡写到 %s（已有就覆盖）。读它的是以后接手这个角色的 agent：它看不到这段对话，只有这张卡。"
+            "只写接手的人用得上的，全文 1500 字以内，按这个结构：\n"
+            "# %s 交接卡\n"
+            "- 职责：%s\n\n"
+            "## 已定的结论\n<每条一行：定了什么，为什么这么定，依据是什么（文件路径、命令结果，或谁在哪天说的）。"
+            "对话里说过、文件里看不出来的决定和原因最要紧。没核实的不要写成结论>\n\n"
+            "## 当前进度\n<做完了什么，停在哪一步，下一步是什么>\n\n"
+            "## 关键文件\n<路径 + 一句话说明>\n\n"
+            "## 未决问题\n<等谁决定什么；没有就写“无”>\n\n"
+            "## 踩过的坑\n<试过但不行的做法和原因，免得重来；没有就写“无”>"
+            % (card_file(d, m["name"]), m["name"],
+               "%s（登记的是这句，不准确就改）" % m["role"] if m.get("role") else "<一句话>"))
+
+
+def read_card(d, name):
     try:
-        r = json.loads(out)
-    except ValueError:
-        r = {}
-    if rc != 0 or not r.get("ok"):
-        die("没有送到云端成员 %s：%s" % (c["name"], r.get("error") or out or "claude 没有说明原因"))
-    log_message(d, who, c["name"], [], "cloud", args.summary or args.message)
-    done(sent_to=c["name"], sender=who, via="cloud", url=c["url"], how_to_read=CLOUD_READ)
+        with open(card_file(d, name), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def card_problems(text):
+    if text is None:
+        return ["没有这个文件"]
+    out = []
+    missing = [h for h in CARD_HEADS if not re.search(r"^#+\s*%s" % h, text, re.M)]
+    if missing:
+        out.append("缺少小节：" + "、".join(missing))
+    if any(h in text for h in CARD_HINTS):
+        out.append("模板里的提示语还没有换成内容")
+    body = re.sub(r"^#.*$", "", text, flags=re.M)
+    if len("".join(body.split())) < CARD_MIN:
+        out.append("内容太少（正文不到 %d 字）" % CARD_MIN)
+    return out
+
+
+def register_card(d, state, m, text):
+    """Keep the card in the roster's store (the previous one stays beside it) and note
+    on the member that it has one."""
+    dst = os.path.join(roster.keep(gid_of(d, state), m["name"]), "card.md")
+    if os.path.exists(dst):
+        with open(dst, encoding="utf-8", errors="replace") as f:
+            was = f.read()
+        if was != text:
+            stamp = time.strftime("%Y%m%d-%H%M", time.localtime(os.path.getmtime(dst)))
+            os.replace(dst, dst[:-3] + "-%s.md" % stamp)
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write(text)
+    m["card"], m["card_at"] = dst, time.strftime("%Y-%m-%d %H:%M")
+    m.pop("card_asked", None)
+    role = re.search(r"^[-*]?\s*职责[:：]\s*(\S.*)$", text, re.M)
+    if role and not m.get("role"):
+        m["role"] = clip_line(role.group(1), 80)
+    store(d, state)
+    return {"card": dst, "file": card_file(d, m["name"]), "chars": len(text), "role": m.get("role"),
+            "long": "交接卡有 %d 字，接手的人未必读完；可以让它压缩。" % len(text)
+            if len(text) > CARD_LONG else None}
+
+
+def no_card_reason(m):
+    if m.get("review"):
+        return "%s 是只读审阅者，写不了文件" % m["name"]
+    if not alive(m["session"]):
+        return "%s 不在 tmux 中，没法让它写" % m["name"]
+    return None
+
+
+def last_prompt(agent, sid):
+    """When the conversation's latest user message arrived (epoch), or None."""
+    path = transcript_file(agent, sid)
+    if not path:
+        return None
+    at = None
+    try:
+        for ev in {"claude": claude_events, "codex": codex_events, "agy": agy_events}[agent](path):
+            if ev[0] == "user" and ev[2]:
+                at = ev[2]
+    except Exception:
+        return None
+    return epoch(at) or None
+
+
+def card_current(d, m):
+    """The project holds a usable card that m wrote in its latest turn: it has taken no
+    request since, so there is nothing the card could be missing."""
+    if card_problems(read_card(d, m["name"])):
+        return False
+    last = last_prompt(m["agent"], member_session_id(m))
+    return bool(last and os.path.getmtime(card_file(d, m["name"])) >= last - 1)  # agy logs whole seconds
+
+
+def ask_card(d, state, m, minutes):
+    """Have m write its handover card and wait for it. (result, state, m): the group is
+    read again afterwards, others may have changed it meanwhile."""
+    name, asked = m["name"], m.get("card_asked")
+    end = turn_end(m["agent"], member_session_id(m))
+    if asked and time.time() - asked < WAIT_MAX and not (end and end["at"] >= int(asked)):
+        t0, via = asked, "asked_before"  # an earlier call was cut short: it is still on it
+    else:
+        t0 = m["card_asked"] = time.time()
+        store(d, state)
+        via = deliver(d, state, m, "[from crew %s] main 请你现在写交接卡。%s\n写完只回复：交接卡已写好。"
+                      % (time.strftime("%H:%M"), card_guide(d, m)))
+    until, seen = time.time() + minutes * 60, {}
+    while time.time() < until:
+        time.sleep(WAIT_POLL)
+        kind, said = look(d, m, {"at": t0}, terminal.hook_records(), seen)
+        if kind in (None, "needs_user"):
+            continue
+        state = load(d)
+        m = member(state, name)
+        if kind == "closed" or not m:
+            return {"status": "closed", "note": "它的会话在写卡期间关掉了。"}, state, m
+        text = read_card(d, name)
+        if text is None or os.path.getmtime(card_file(d, name)) < t0 - 1:
+            return {"status": "not_written", "event": kind, "said": clip(said.strip(), SAID_CHARS),
+                    "note": "它这一轮结束了，但没有写出交接卡。用 read 看它说了什么。"}, state, m
+        bad = card_problems(text)
+        if bad:
+            return {"status": "invalid", "problems": bad, "file": card_file(d, name),
+                    "note": "交接卡还不能用。用 send 告诉它要补什么，再运行 card %s --check。" % name}, state, m
+        return dict(register_card(d, state, m, text), status="ready", via=via), state, m
+    return {"status": "pending", "via": via,
+            "note": "等了 %g 分钟它还没写完。再运行一次同样的命令会接着等，不会重复要求。" % minutes}, load(d), m
+
+
+def cmd_card(args):
+    d, state = need_state(args)
+    who = caller(state, state["group"])[0]
+    name = args.name or who
+    m = member(state, name)
+    if not m:
+        die(GUEST % (state["group"], member(state, "main")["agent"], os.path.join(d, STATE))
+            if who == "guest" and not args.name else
+            "没有成员 %s。现有：%s" % (name, "、".join(x["name"] for x in state["members"])))
+    if args.name and name != who:
+        need_main(state, "让别的成员写交接卡")
+    if args.check:
+        bad = card_problems(read_card(d, name))
+        if bad:
+            die("交接卡还不能用：%s。文件：%s" % ("；".join(bad), card_file(d, name)))
+        done(member=name, status="ready", **register_card(d, state, m, read_card(d, name)))
+        return
+    if name == who:
+        if m.get("review"):
+            die("只读审阅者写不了交接卡。")
+        done(member=name, file=card_file(d, name), has_card=bool(m.get("card")),
+             how=card_guide(d, m) + "\n写完运行一次 card --check 登记。")
+        return
+    why = no_card_reason(m)
+    if why:
+        die(why + "。")
+    r = ask_card(d, state, m, args.minutes)[0]
+    done(member=name, **r)
+
+
+def archive_member(d, state, m):
+    """Export m's conversation into the roster's store; the file, or None when its CLI
+    no longer has the log. Before its session is closed: the live id is the right one."""
+    sid = member_session_id(m)
+    if not sid or not transcript_file(m["agent"], sid):
+        return None
+    state.setdefault("id", roster.group_id(d, state))
+    x = export_transcript(m["agent"], sid, "%s（%s，组 %s）" % (m["name"], m["agent"], state["group"]))
+    roster.keep(state["id"], m["name"])
+    p = roster.archive_path(state["id"], m["name"], sid)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(x["text"])
+    return p
+
+
+def cmd_retire(args):
+    d, state = need_state(args)
+    need_main(state, "让成员退役")
+    m = member(state, args.name)
+    if not m:
+        gone = retired_member(state, args.name)
+        die("%s 已经离开了（%s）。" % (args.name, gone["left"]) if gone else
+            "没有成员 %s。现有：%s" % (args.name, "、".join(x["name"] for x in state["members"])))
+    if m["name"] == "main":
+        die("main 不能退役。要换一个上下文更轻的 main：main 运行 card 写好自己的交接卡，"
+            "用户在项目目录新开一个会话，让它先读 %s。" % card_file(d, "main"))
+    name, note = m["name"], None
+    if args.no_card:
+        note = "按要求没有写交接卡。"
+    elif no_card_reason(m):
+        note = no_card_reason(m) + "，所以没有新的交接卡。"
+    elif card_current(d, m):
+        register_card(d, state, m, read_card(d, name))
+    else:
+        r, state, m = ask_card(d, state, m, args.minutes)
+        if r["status"] != "ready":
+            r["card_status"] = r.pop("status")
+            done(retired=None, member=name, **r,
+                 next="%s 还在，没有退役。交接卡好了以后再运行 retire %s；不要卡就加 --no-card。" % (name, name))
+            return
+    closed = drop_members(d, state, [name], why="retired")
+    rec = retired_member(state, name)
+    done(retired=name, closed_session=closed[name], card=rec.get("card"), archive=rec.get("archive"),
+         card_note=note, left=[x["name"] for x in state["members"]],
+         back="以后要它回来：rehire %s（新成员先读交接卡，不带旧对话）。" % name)
+
+
+def handover(d, name, old):
+    """Put what the previous holder left where the new one can read it; the lines that
+    tell it so."""
+    was = "%s %s" % (old["agent"], old.get("model") or "")
+    card, arch, t = old.get("card"), old.get("archive"), ""
+    if card and os.path.exists(card):
+        os.makedirs(os.path.join(d, CARDS), exist_ok=True)
+        shutil.copyfile(card, card_file(d, name))
+        t += ("你接替的是 %s 离开的同名成员（原来是 %s）。先读它留下的交接卡 %s：你对这个角色的了解只有这张卡。"
+              "卡里的结论动手前按它写的依据核实一下，文件可能已经变了。"
+              % (old.get("left", "之前"), was.strip(), card_file(d, name)))
+    else:
+        t += "你接替的是 %s 离开的同名成员（原来是 %s），它没有留下交接卡。" % (old.get("left", "之前"), was.strip())
+    if arch and os.path.exists(arch):
+        dst = os.path.join(d, ".crew", "archive", name + ".md")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(arch, dst)
+        t += "它的完整对话记录在 %s，很长，不要整篇读；要查当时为什么这么定，在里面搜关键词。" % dst
+    return t
+
+
+def cmd_rehire(args):
+    d = os.path.abspath(args.dir) if args.here else find_dir(args.dir)
+    state = load(d)
+    if not state:
+        die("%s 及其上级目录里没有 %s。" % (os.path.abspath(args.dir), STATE))
+    old = retired_member(state, args.name)
+    if not old:
+        gone = [x["name"] for x in state.get("retired") or [] if not x.get("review")]
+        die("%s 不在已离开的成员里。%s" % (args.name, "可以叫回来的：" + "、".join(gone) if gone
+                                              else "这个组还没有离开的成员。"))
+    if old.get("review"):
+        die("审阅者不用 rehire：重新运行 review。")
+    same = not args.agent or args.agent == old["agent"]
+    args.agent = args.agent or old["agent"]
+    if not args.model:
+        if not same:
+            die("换了 CLI（原来是 %s），要同时用 --model 指定模型。" % old["agent"])
+        args.model = old.get("model")
+    args.effort = args.effort or (old.get("effort") if same else None) or "high"
+    if same and args.agent == "codex":
+        args.sandbox = args.sandbox or bool(old.get("sandbox"))
+        args.mcp_approve = args.mcp_approve or list(old.get("mcp_approve") or [])
+    cmd_spawn(args, back=True)
 
 
 def build_parser():
@@ -3154,18 +3450,15 @@ def build_parser():
     s.add_argument("--refresh", action="store_true", help="ignore the 10-minute cache")
     s.set_defaults(fn=cmd_quota)
 
-    s = sub.add_parser("advise", help="recommend a model for a task type")
+    s = sub.add_parser("advise", help="recommend a model for a task type: your preference "
+                                      "for it first, then by remaining quota")
     s.add_argument("--task", required=True)
     s.add_argument("--effort", default="high")
     s.add_argument("--top", type=int, default=6)
-    s.add_argument("--all", action="store_true", help="consider every model, not only the menu")
+    s.add_argument("--all", action="store_true",
+                   help="consider every model, not only the menu and your preferences")
     s.add_argument("--verbose", action="store_true", help="list every candidate")
     s.set_defaults(fn=cmd_advise)
-
-    s = sub.add_parser("rankings", help="show, or import, the leaderboard snapshot used by advise")
-    s.add_argument("action", nargs="?", choices=["status", "show", "import", "schema"], default="status")
-    s.add_argument("file", nargs="?", help="import: the JSON file; show: one category key")
-    s.set_defaults(fn=cmd_rankings)
 
     s = sub.add_parser("doctor", help="check dependencies, model lists, quota sources, config")
     s.add_argument("--refresh", action="store_true")
@@ -3181,6 +3474,7 @@ def build_parser():
     s.add_argument("--mcp-approve", action="append", default=[], metavar="SERVER",
                    help="codex only: let this member call SERVER's MCP tools without approval; "
                         "repeat for several")
+    s.add_argument("--role", help="what this member is responsible for, one line (shown in the roster)")
     s.add_argument("--from", dest="split_from", help="member whose pane to split")
     s.add_argument("--split", choices=["v", "h"])
     s.add_argument("--main-model", help="model id of the calling main agent")
@@ -3189,6 +3483,60 @@ def build_parser():
                    help="use this directory's group even if a parent directory has one")
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_spawn)
+
+    s = sub.add_parser("rehire", help="bring back a member that left: a new agent that starts "
+                                      "from its handover card, not its old conversation")
+    s.add_argument("name")
+    s.add_argument("--agent", choices=["claude", "codex", "agy"], help="default: as before")
+    s.add_argument("--model", help="default: as before")
+    s.add_argument("--effort", help="default: as before")
+    s.add_argument("--sandbox", action="store_true", help="codex only, see spawn")
+    s.add_argument("--mcp-approve", action="append", default=[], metavar="SERVER",
+                   help="codex only, see spawn")
+    s.add_argument("--role", help="default: as before")
+    s.add_argument("--from", dest="split_from", help="member whose pane to split")
+    s.add_argument("--split", choices=["v", "h"])
+    s.add_argument("--main-model", help="model id of the calling main agent")
+    s.add_argument("--main-effort", help="effort of the calling main agent")
+    s.add_argument("--here", action="store_true",
+                   help="use this directory's group even if a parent directory has one")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_rehire)
+
+    s = sub.add_parser("retire", help="main: a member writes its handover card, its conversation "
+                                      "is archived, its session closed; its record stays")
+    s.add_argument("name")
+    s.add_argument("--no-card", action="store_true", help="do not ask for a handover card")
+    s.add_argument("--minutes", type=float, default=CARD_WAIT,
+                   help="how long to wait for the card (default %d)" % CARD_WAIT)
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_retire)
+
+    s = sub.add_parser("card", help="a handover card: how to write your own, or (main) have a "
+                                    "member write its card now")
+    s.add_argument("name", nargs="?", help="default: the caller")
+    s.add_argument("--check", action="store_true", help="the card is written: check and register it")
+    s.add_argument("--minutes", type=float, default=CARD_WAIT,
+                   help="how long to wait for a member (default %d)" % CARD_WAIT)
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_card)
+
+    s = sub.add_parser("role", help="what a member is responsible for, one line")
+    s.add_argument("text", nargs="?", help="omit to show it")
+    s.add_argument("--for", dest="for_", metavar="NAME", help="main only: another member's")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_role)
+
+    s = sub.add_parser("roster", help="every group and member on this machine, including those that left")
+    s.add_argument("--text", action="store_true", help="readable tables instead of JSON")
+    s.add_argument("--scan", nargs="+", metavar="FOLDER",
+                   help="register the groups found under these folders")
+    s.add_argument("--archive", action="store_true",
+                   help="export every conversation on record that its CLI still holds")
+    s.add_argument("--forget", metavar="GROUP[/MEMBER]",
+                   help="delete a group (name, id or folder), or one of its members, from the roster")
+    s.add_argument("--restore", metavar="ID", help="undo a delete, by the id it returned")
+    s.set_defaults(fn=cmd_roster)
 
     s = sub.add_parser("send", help="message another member")
     s.add_argument("--to", required=True)
@@ -3229,15 +3577,12 @@ def build_parser():
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_inbox)
 
-    s = sub.add_parser("remove", help="main: close a member's session and drop it from the group")
+    s = sub.add_parser("remove", help="main: close a member's session and take it out of the group")
     s.add_argument("name")
+    s.add_argument("--forget", action="store_true",
+                   help="keep no record, card or archive (also deletes those of a member that left)")
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_remove)
-
-    s = sub.add_parser("prune", help="main: list members whose tmux session is gone; --yes drops them")
-    s.add_argument("--yes", action="store_true", help="drop them (default: only list)")
-    s.add_argument("--dir", default=os.getcwd())
-    s.set_defaults(fn=cmd_prune)
 
     s = sub.add_parser("task", help="record what you (or, for main, another member) are doing now and next")
     s.add_argument("--for", dest="for_", metavar="NAME", help="main only: set another member's tasks")
@@ -3282,16 +3627,6 @@ def build_parser():
     s.add_argument("--text", action="store_true", help="print the diff instead of JSON")
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_changes)
-
-    s = sub.add_parser("cloud", help="main: hand a task to a Claude Code cloud session; "
-                                     "without arguments, list them")
-    s.add_argument("name", nargs="?")
-    s.add_argument("task", nargs="?")
-    s.add_argument("--model", help="default: the CLI's")
-    s.add_argument("--yes", action="store_true",
-                   help="start it (default: only show what would be uploaded)")
-    s.add_argument("--dir", default=os.getcwd())
-    s.set_defaults(fn=cmd_cloud)
 
     s = sub.add_parser("board", help="every member: busy or idle, current and scheduled tasks")
     s.add_argument("--text", action="store_true", help="a readable table instead of JSON")

@@ -1,12 +1,11 @@
 ---
 name: crew
-description: Split the current cmux or iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session. Members message each other; wait for one to finish and see what it changed; hand a task to a Claude Code cloud session; open a read-only reviewer that checks a conversation for hallucinations, across CLIs; read each CLI's remaining quota and recommend a model per task; save and restore the whole group with its conversations. macOS. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, which model for frontend, show quota, save or restore the crew. 在 cmux 或 iTerm2 分屏新开 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，等成员做完并看它改了什么，把任务交给云端，开只读审阅者查幻觉，读取额度并推荐模型，保存与恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、等它做完告诉我、看看它改了什么、放到云端跑、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
-version: 2.1.0
-argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | wait [name] | changes <name> | cloud <name> <task> | log | inbox | remove <name> | prune | review <model> [effort] | transcript | models | advise <task> | quota | rankings | board | task | flow | watch | status | whoami | save | restore | doctor]"
+description: Split the current cmux or iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session. Members message each other; wait for one to finish and see what it changed; open a read-only reviewer that checks a conversation for hallucinations, across CLIs; read each CLI's remaining quota and recommend a model per task; save and restore the whole group with its conversations; keep a roster of all members, retire one with a handover card, rehire it later. macOS. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, which model for frontend, show quota, save or restore the crew. 在 cmux 或 iTerm2 分屏新开 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，等成员做完并看它改了什么，开只读审阅者查幻觉，读取额度并推荐模型，保存与恢复整组，查看通讯录，让成员带交接卡退役、以后再接手。用户运行 /crew，或说新开一个 agent、给 design 发消息、等它做完告诉我、看看它改了什么、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组、看通讯录、让 design 退役或回来时使用。
+version: 3.0.0
+argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | wait [name] | changes <name> | log | inbox | remove <name> | roster | role [text] | card [name] | retire <name> | rehire <name> | review <model> [effort] | transcript | models | advise <task> | quota | board | task | flow | watch | status | whoami | save | restore | doctor]"
 allowed-tools:
   - Bash(python3 ~/.claude/skills/crew/scripts/crew.py *)
   - Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/crew.py *)
-  - WebFetch(domain:arena.ai)
 metadata:
   openclaw:
     emoji: "🧑‍🤝‍🧑"
@@ -59,9 +58,9 @@ python3 $CREW <子命令> ...
 | 文件 | 什么时候读 |
 |---|---|
 | `references/review.md` | 用户要审阅对话（`review`）或导出对话（`transcript`） |
-| `references/models.md` | 推荐模型的规则细节、改个人偏好、看或更新排行榜（`rankings`） |
+| `references/models.md` | 推荐模型的规则、任务类型、改个人偏好（`roles.json`） |
 | `references/work.md` | 交办之后等结果、看成员改了什么（`wait`、`changes`）的细节 |
-| `references/cloud.md` | 用户要把任务放到云端跑（`cloud`）。**启动前必读** |
+| `references/roster.md` | 用户要看通讯录（`roster`），或让成员写交接卡、退役、重新上岗（`card`、`retire`、`rehire`）。**退役和重新上岗前必读** |
 | `references/messaging.md` | 投递方式的细节、agy 通道登记、跨组发消息 |
 | `references/save-restore.md` | 保存、恢复出问题，或用户问细节、已知限制 |
 | `references/cmux.md` | 在 cmux 里使用：侧栏、通知、消息和恢复的差别，或 cmux 里出问题 |
@@ -90,7 +89,8 @@ python3 $CREW <子命令> ...
    - main 是 Codex 时必须以 full access 运行，否则沙箱会拦住 tmux 和分屏；恢复时 main 也按 full access 启动。
    - main 是 Codex 且在 iTerm2 里时，还需要有一个已经在 iTerm2 里运行的 tmux（最简单是在 tmux 里启动 codex）：Codex 的命令由后台守护进程执行，macOS 不允许它直接控制 iTerm2，脚本会改由 tmux 代发分屏请求。在 cmux 里没有这个要求。
    - 名称只能用小写字母、数字、连字符。
-   - 用户口头说的模型（如"astra 62"）对应到 `models` 输出里的 `model` 字段；对不上就问，不要猜一个相近的。
+   - 知道这个成员负责什么时加 `--role "<一句话>"`，它显示在通讯录里；之后可用 `role` 修改。
+   - 用户只说系列名（`astra`、`neon`、`opus`）时原样传给 `--model`，脚本取该 CLI 列出的最新版，返回的 `model` 是实际用的那个，转告用户。说了版本（如"astra 62"）就对应到 `models` 输出里的 `model` 字段；对不上就问，不要猜一个相近的。
    - 默认分屏位置：第 1 个在 main 右侧，第 2 个在第 1 个下方，第 3 个在 main 下方，之后依次在已有 agent 右侧。要指定位置用 `--from <成员名> --split v|h`（v 左右分，h 上下分）。
    - codex 默认以 full access 启动（`-s danger-full-access -a never`）：执行命令不受沙箱限制，也不请求审批，范围是整台机器；这样它才能连上 tmux 主动给组员发消息。用户明确要求保留沙箱时加 `--sandbox`，此时 codex 不能主动发消息，只能被读取，但 MCP 工具调用会在它的窗格里请用户批准。
    - **Codex 组员和 MCP**：`-a never` 下，需要批准的 MCP 工具调用会被直接拒绝，不会询问。用户明确要某个组员不经询问使用某个 MCP 服务时，加 `--mcp-approve <服务名>`（可重复；只限 Codex 配置文件里的服务，插件自带的不行），只对这个组员生效，恢复时保留。不要自己决定加它：它让该组员不经询问就能调用这个服务的全部工具。
@@ -128,16 +128,22 @@ python3 $CREW read --name design --lines 80
 
 所有 `event` 的含义、选项和限制见 `references/work.md`。
 
-## cloud：把任务交给云端的 Claude
-
-`python3 $CREW cloud <名称> "<任务>"` 只列出会上传什么，不启动。**它会把代码发到本机之外并计入用户用量：把 `plan` 告诉用户，得到明确同意后才加 `--yes`。** 用户没提云端时不要主动改用。执行前先读 `references/cloud.md`。
-
-## inbox / remove / prune：收件箱与成员管理
+## inbox / remove：收件箱与成员管理
 
 - **收件箱**：main 不在 tmux 里时，组员发给它的消息（含 `--cc main`）存在 `<项目>/.crew/inbox/main.jsonl`。任何 crew 命令的返回里出现 `main_inbox_unread: N`（`board --text` 也会显示一行 ✉）时，main 运行 `python3 $CREW inbox --text` 读取并处理：读过即标为已读，`--all` 连已读的一起看，`--keep` 不标已读。组员看到这个字段不用理会。
-- **移除成员**：`python3 $CREW remove <名称>`，只有 main 能用：关掉它的 tmux 会话（还开着的话），从 `.crew.json` 删掉，清掉它的任务登记和排队中的消息。不能移除 main。
-- **清理离线成员**：`python3 $CREW prune` 只列出 tmux 会话已不存在的成员，不删除；用户确认后 `prune --yes` 一起删。**重启电脑后所有成员都会显示为不在**，那时应先 `restore`，不要 prune。
-- 移除或清理前先告诉用户要删谁。
+- **移除成员**：`python3 $CREW remove <名称>`，只有 main 能用：关掉它的 tmux 会话（还开着的话），把它移出组，清掉它的任务登记和排队中的消息。它的记录和导出的对话留在通讯录里，以后可以 `rehire`；确实什么都不留时加 `--forget`。不能移除 main。**重启电脑后所有成员都会显示为不在**，那时应先 `restore`，不要移除。
+- 移除前先告诉用户要移走谁。成员做过实事、以后可能还要接着做时，用 `retire` 而不是 `remove`（见下一节）。
+
+## roster / card / retire / rehire：通讯录与交接
+
+通讯录记这台机器上 crew 开过的所有组和成员，放在项目之外（`~/.config/crew/`），成员有变动时自动更新，不用手动登记。
+
+- **查看**：`python3 $CREW roster --text` 得到每组一张 Markdown 表（成员、职责、CLI · 模型、状态、对话记录、有没有交接卡），原样转述给用户。
+- **从通讯录删除**：`python3 $CREW roster --forget <组>` 或 `<组>/<成员>`，只动通讯录、不动项目，删掉的东西在回收站留 30 天，`roster --restore <id>` 撤销。删之前告诉用户要删哪些。
+- **职责**：`python3 $CREW role "<一句话>"` 写自己的，main 用 `role --for <名称> "…"` 替别人写。
+- **退役**：`python3 $CREW retire <名称>`（main 专用）先让成员写交接卡，再导出对话、关会话，记录留在通讯录。**最长等 6 分钟：Claude Code 里给 Bash 设 `timeout: 400000`**；被打断了再运行一次即可，不会重复要求。返回 `retired: null` 表示没拿到可用的卡，成员还在。
+- **重新上岗**：`python3 $CREW rehire <名称>` 开一个新对话接这个角色，只读交接卡，不带旧对话。它会先说出自己理解的职责和下一步，**把这段话转述给用户核对**，再交办。
+- `card`（让成员写或更新交接卡）、`roster --scan`（补登记已有的组）、`roster --archive`（把还在 CLI 里的对话都导出备份，CLI 会自己删旧对话）、删除的细节、各状态的含义和限制见 `references/roster.md`。**执行 retire、rehire 前先读它。**
 
 ## review：请另一个 agent 审阅对话
 
@@ -150,8 +156,9 @@ python3 $CREW advise --task frontend        # 推荐 + 候选清单和理由
 python3 $CREW quota                         # 三家剩余额度（10 分钟缓存，--refresh 强制重读）
 ```
 
+- 规则：用户为这类任务指定的模型优先（写在 `~/.config/crew/roles.json`，同一系列取最新版），其余按剩余额度从高到低，额度低于 20% 的排最后。任务类型有 `main`（统筹）、`coding`、`frontend`、`eval`（评测）、`review` 等；用户说的对不上就选最接近的，并说明选了哪个。
 - 汇报时给出推荐、它的 `why`，以及一两个备选；不要只报模型名。额度读不到时显示为未知，不阻止 spawn。
-- 任务类型、推荐规则、个人偏好（`~/.config/crew/roles.json`）、排行榜的查看和更新见 `references/models.md`。用户要改偏好、看排行榜，或 `rankings` 返回 `stale: true` 而用户在让你挑模型时，先读它。
+- 用户说“X 适合做 Y”“以后 Y 都用 X”时写进 `roles.json`。写法、全部任务类型和选项见 `references/models.md`，改偏好前先读它。
 
 ## board / task：任务看板
 
@@ -210,10 +217,11 @@ python3 $CREW save --main-model <你自己的模型 ID> --main-effort <你自己
 
 ## doctor
 
-`python3 $CREW doctor`：检查 macOS、python3、tmux、cmux、iTerm2、各 CLI 及其模型列表、三家额度能否读到、排行榜和个人配置。CLI 升级后行为不对时先跑它，把结果给用户（或贴到 issue）。
+`python3 $CREW doctor`：检查 macOS、python3、tmux、cmux、iTerm2、各 CLI 及其模型列表、三家额度能否读到、个人配置。CLI 升级后行为不对时先跑它，把结果给用户（或贴到 issue）。
 
 ## 权限与隐私（要点）
 
 - **Codex 组员默认 full access**（`-s danger-full-access -a never`）：不受沙箱限制、不请求审批，范围是整台机器；需要批准的 MCP 工具调用会被直接拒绝（见 spawn）。第一次给用户开 Codex 组员时说明这两点。
-- 额度只在本机读取，不联网、不上传；排行数据只由 main 用自己的网页工具读取。
+- 额度只在本机读取，不联网、不上传。crew 的脚本自己不发网络请求，也没有把代码或对话发到本机之外的功能。
+- 通讯录、交接卡和导出的对话存在 `~/.config/crew/`，只在本机。
 - 读取和写入了哪些文件、`allowed-tools` 的作用见 `references/privacy.md`。

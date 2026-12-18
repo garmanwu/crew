@@ -1,4 +1,4 @@
-"""Tests for handing out work: snapshots, end-of-turn detection, wait, changes, cloud.
+"""Tests for handing out work: snapshots, end-of-turn detection, wait, changes.
 
 Run from the skill directory: python3 -m unittest discover -s tests
 """
@@ -316,61 +316,3 @@ class Wait(Files):
         self.run_json("send", "--to", "ada", "干活")
         self.run_json("remove", "ada")
         self.assertEqual(crew.load_asks(self.d), {})
-
-
-class Cloud(Files):
-    def setUp(self):
-        super().setUp()
-        self.group(("main", "claude", "opus", {}), ("ada", "claude", "opus", {}))
-        self.started = []
-        self.patch(crew, "installed", lambda a: True)
-        self.patch(crew, "start_cloud", lambda d, n, model, task, timeout=0: (
-            self.started.append(task) or ("session_1", "https://claude.ai/code/session_1", [])))
-
-    def repo(self):
-        self.write("a.txt")
-        self.git("init", "-q")
-        self.git("add", "a.txt")
-        self.git("commit", "-qm", "i")
-
-    def test_needs_a_repository_and_a_yes(self):
-        self.assertIn("git 仓库", self.run_json("cloud", "far", "干活")[1]["error"])
-        self.repo()
-        self.git("remote", "add", "origin", "https://user:secret@github.com/o/r.git")
-        self.write("a.txt", "changed\n")
-        code, r = self.run_json("cloud", "far", "干活")
-        self.assertTrue(r["needs_confirmation"])
-        self.assertEqual((r["plan"]["remote"], r["plan"]["uncommitted_files"], r["plan"]["head_is_pushed"]),
-                         ("https://github.com/o/r.git", 1, False))
-        self.assertEqual(self.started, [])
-
-    def test_start_list_board_remove(self):
-        self.repo()
-        code, r = self.run_json("cloud", "far", "干活", "--yes")
-        self.assertEqual((r["session_id"], self.started[0].startswith("干活\n")), ("session_1", True))
-        self.assertEqual(len(self.run_json("cloud")[1]["cloud"]), 1)
-        self.patch(crew, "busy_state", lambda m, records=None: "空闲")
-        self.patch(crew, "live_model", lambda m: None)
-        out = self.run_cmd("board", "--text", "--no-quota")[1]
-        self.assertIn("| far | 云端 | claude · 默认 |", out)
-        self.assertIn("组里已有", self.run_json("cloud", "far", "x", "--yes")[1]["error"])
-        self.assertIn("claude.ai/code", self.run_json("remove", "far")[1]["note"])
-        self.assertEqual(self.run_json("cloud")[1]["cloud"], [])
-
-    def test_only_main_starts_one(self):
-        self.repo()
-        self.who = "ada"
-        self.assertEqual(self.run_json("cloud", "far", "干活", "--yes")[0], 1)
-        self.assertEqual(self.started, [])
-
-    def test_send(self):
-        self.repo()
-        self.run_json("cloud", "far", "干活", "--yes")
-        calls = []
-        self.patch(crew, "run", lambda *a, stdin=None: calls.append((a, stdin)) or (0, '{"ok": true}'))
-        code, r = self.run_json("send", "--to", "far", "-- 再加一条")
-        self.assertEqual(r["via"], "cloud")
-        self.assertIn("session_1", calls[0][0])
-        self.assertTrue(calls[0][1].endswith("-- 再加一条"))
-        self.patch(crew, "run", lambda *a, stdin=None: (1, '{"ok": false, "error": "archived"}'))
-        self.assertIn("archived", self.run_json("send", "--to", "far", "x")[1]["error"])

@@ -123,6 +123,18 @@ class Startup(CrewTest):
         self.assertEqual(crew.wait_ready("g-a"), "ready")
         self.assertEqual(self.keys, ["Escape"])
 
+    def test_the_opening_screen_is_not_ready(self):
+        logo = "  >_ OpenAI Codex\n" + "    ⣠⣴⣾⣿⣿⣿⣿⣿⣿⣷⣦⣠⣤⣤⣤⣤⣄\n" * 4 + "› Ask Codex to do anything\n"
+        trust = "  Trust this folder? Codex can read\n› 1. Trust and continue\n  2. Back to Agent Command Center\n"
+        self.play(logo, logo, logo, logo, logo, trust, "› \n")
+        self.assertEqual(crew.wait_ready("g-a"), "ready")
+        self.assertEqual(self.keys, ["Enter"])
+        # a CLI that keeps such a screen is still taken as ready in the end
+        clock = iter(range(0, 1000, 5))
+        self.patch(crew.time, "time", lambda: next(clock))
+        self.play(logo)
+        self.assertEqual(crew.wait_ready("g-a"), "ready")
+
     def test_other_questions_are_left_to_the_user(self):
         self.play("Pick a theme\n› 1. Dark\n  2. Light\n")
         self.assertEqual(crew.wait_ready("g-a"), "dialog")

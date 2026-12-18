@@ -11,10 +11,10 @@
   - agy：在隐藏终端里启动一次 `agy`，用 `--settings` 临时注入状态栏命令（指向本 skill 的 `advise.py`），读取它交给状态栏的额度数据，不发送对话；
   - 两个探测都在 crew 自己的空目录 `~/.cache/crew/probe` 里运行，首次会自动确认"信任此文件夹"。
   - `CREW_NO_QUOTA=1` 关闭以上全部读取。
-- **排行数据**只由 main 用自己的网页工具读取，脚本不联网。
+- **不联网**：crew 的脚本自己不发网络请求，也没有把代码或对话发到本机之外的功能。联网的只有各 CLI 自己。
 - **review** 会读取被审对话在本机的记录（`~/.claude/projects/`、`~/.codex/sessions/`、`~/.gemini/antigravity-cli/brain/`），导出到项目内的 `.crew/review/`，不上传。
-- 写入的文件：项目内 `.crew.json`、`.crew/`（含消息记录 `messages.jsonl`，只记每条消息的第一行；main 的收件箱 `inbox/main.jsonl`，存消息全文）、`<组名>-crew.command`；项目是 git 仓库时在 `.git/info/exclude` 末尾加三行忽略规则；用户目录 `~/.config/crew/`（偏好、排行）和 `~/.cache/crew/`（额度缓存）。
+- 写入的文件：项目内 `.crew.json`、`.crew/`（含消息记录 `messages.jsonl`，只记每条消息的第一行；main 的收件箱 `inbox/main.jsonl`，存消息全文）、`<组名>-crew.command`；项目是 git 仓库时在 `.git/info/exclude` 末尾加三行忽略规则；用户目录 `~/.config/crew/`（偏好、通讯录）和 `~/.cache/crew/`（额度缓存）。
 - **wait / changes** 读取成员的对话记录（同上三处），判断一轮是否结束并取最后一条消息；在 `.crew/snap.git` 保存项目文本文件的副本用于比较，不含二进制、超过 1 MB 的和像凭据的文件（按文件名判断）。都只在本机。
-- **cloud** 是唯一会把代码发到本机之外的功能：通过 `claude --cloud` 由 Anthropic 从 GitHub 克隆，或上传整个本地仓库。必须加 `--yes` 才启动；`allowed-tools` 会让这条命令不再弹出权限确认，所以 agent 必须先在对话里得到用户同意。见 `references/cloud.md`。
+- **通讯录**（`roster`、`card`、`retire`、`rehire`）：`~/.config/crew/roster.json` 记每个组的目录、成员的 CLI、模型、会话 ID 和职责；`~/.config/crew/roster/` 存交接卡和成员离开时导出的对话（Markdown，内容和 `review` 导出的一样，可能含对话里出现过的任何东西）；都只在本机，不上传。`rehire` 会把交接卡和归档复制进项目的 `.crew/`。`roster --forget` 把记录、卡和归档移进 `~/.config/crew/trash/`，30 天后清除；`remove --forget` 直接删除。
 - **cmux**：只和本机的 cmux 应用通讯（分屏、侧栏、通知、agent 消息），并读取 cmux 记录的 agent 状态（`cmux sessions`）。成员启动时，窗格的 cmux 变量经一个仅本人可读的临时文件传入，读完即删。成员不带 cmux Computer Use，审阅者不接入 cmux，见 `references/cmux.md`。
-- Claude Code 里，frontmatter 的 `allowed-tools` 让本 skill 的脚本命令和读取 arena.ai 不必逐次确认；Codex、agy 按各自的权限设置处理。
+- Claude Code 里，frontmatter 的 `allowed-tools` 让本 skill 的脚本命令不必逐次确认；Codex、agy 按各自的权限设置处理。

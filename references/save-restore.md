@@ -30,4 +30,4 @@ python3 $CREW save --main-model <你自己的模型 ID> --main-effort <你自己
 - Codex（0.171 起）的命令由后台守护进程执行，脚本靠 `CODEX_THREAD_ID` 和启动时注入的 `CREW_MEMBER` 标记识别调用方。Codex 组员执行 `/clear` 后，新的会话 ID 要等它下一次用 `send` 发消息时才会记录；保存前让它给任意组员发一条消息。
 - main 是 Codex 且不在 tmux 里时，它的窗口是按工作目录和启动时间推断的；同一目录开着多个不属于本组的 Codex 窗口时可能分屏到错的窗口，用 `whoami` 核对 `tty`。
 - 一个组只有一个 main。脚本从当前目录向上找最近的 `.crew.json`，所以在已有组的目录或其子目录里，另一个不属于该组的会话会被识别为 `guest`（`whoami` 可见）：它不能 `spawn` 或 `save`（可以 `review` 自己的对话）。要在子目录另建一个独立的组，用 `spawn --here`。
-- 重启电脑后所有成员的 tmux 会话都不在了，`prune` 会把它们全部列为离线：这时先 `restore`，不要 `prune --yes`。
+- 重启电脑后所有成员的 tmux 会话都不在了，`board` 会把它们全部显示为离线：这时先 `restore`，不要 `remove`。
