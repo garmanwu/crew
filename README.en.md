@@ -29,7 +29,7 @@ Assuming all three can reach Claude, Codex and agy (a sub-agent calls `codex exe
 | Models (Claude / codex / agy) | ✅ ★★★★★ full interactive sessions | ✅ ★★★ codex and agy one-shot only | ★★★ one-shot only |
 | Memory across days | ★★★★★ | ★ starts from zero each time | ★ |
 | User watches and steers live | ★★★★★ | ★ | ★ |
-| Tells you when done or failed | ★★ covered by `board`, `watch` | ★★★★★ built in | ★★★★ ends when the process exits |
+| Tells you when done or failed | ★★★★ `wait` wakes main with the outcome | ★★★★★ built in | ★★★★ ends when the process exits |
 | Robustness (network drops, closed panes, swapped model) | ★★ | ★★★★★ | ★★★★ |
 | Parallel work without clashes (own copy of the code) | ★★ one shared working tree | ★★★★★ can get its own | ★★★ |
 | Hand-over cost (explaining the background) | ★★★★★ members already know | ★★ every brief must be complete | ★ |
@@ -121,6 +121,9 @@ A 50-point Elo gap is roughly a 57% win rate, which is why options inside that m
 | Start an agent | Splits a pane next to main, enters the same folder, creates tmux session `<folder>-<name>`, starts the CLI with the model and effort, and tells it who is in the group and how to send messages |
 | Send a message | Prefixed with `[from <sender> <HH:MM>]`, so a message that waited in a queue is recognisable as older. Members hand work to each other directly; `--cc main` gives main a one-line copy instead of the full text, and `log` and `board` show who told whom what. Codex gets it through `codex queue` and agy through `agentapi`, neither of which touches the input box. For Claude the text is typed, and crew waits until the box is empty and nobody is typing, so it never lands in the middle of what you are typing |
 | Read progress | Captures the other pane's current screen |
+| Wait for results | `wait` watches the members you gave work to, in the background, and wakes main when one finishes, needs your approval, loses its connection or is interrupted, with the last thing it said. No polling |
+| See what changed | `changes <member>` lists what changed in the project since the work was handed out; `--open` shows the diff beside the member. The project need not be a git repository, and yours is never touched |
+| Cloud member | `cloud <name> "<task>"` hands a self-contained task to a Claude Code cloud session. It first lists what would be uploaded and starts only after you agree |
 | Save | Re-reads every pane's current session id, writes `.crew.json` and `<folder>-crew.command` |
 | Restore | Opens a new iTerm2 window or cmux workspace and resumes every agent's conversation in the original layout; live tmux sessions are re-attached, not restarted |
 

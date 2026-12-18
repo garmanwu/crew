@@ -5,6 +5,9 @@ let them message each other, and save / restore the whole group.
 State lives in <project>/.crew.json. Standard library only.
 """
 import argparse
+import contextlib
+import datetime
+import fcntl
 import glob
 import json
 import os
@@ -19,6 +22,7 @@ import time
 import uuid
 
 import advise
+import snapshot
 import terminal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1198,7 +1202,7 @@ def new_session(state, name):
     """tmux session name for a new member `name`; refuses taken or invalid names."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
         die("名称只能用小写字母、数字和连字符：" + name)
-    if member(state, name):
+    if member(state, name) or cloud_member(state, name):
         die("组里已有名为 %s 的 agent。" % name)
     session = state["group"] + "-" + name
     if alive(session):
@@ -1345,9 +1349,12 @@ def cmd_send(args):
             who = sess
     if (member(state, who) or {}).get("review"):
         die("你是只读审阅者，不能给其他 agent 发消息。把意见写在自己的窗格里，由用户决定是否转达。")
+    if cloud_member(state, args.to):
+        return send_cloud(d, cloud_member(state, args.to), who, args)
     m = member(state, args.to)
     if not m:
-        die("没有成员 %s。现有：%s" % (args.to, "、".join(x["name"] for x in state["members"])))
+        die("没有成员 %s。现有：%s" % (args.to, "、".join(
+            x["name"] for x in state["members"] + (state.get("cloud") or []))))
     if m["name"] == who:
         die("不能给自己发消息。")
     # main usually runs outside tmux (until a restore): its mail waits in an inbox
@@ -1369,6 +1376,8 @@ def cmd_send(args):
             die("没有成员 %s（--cc）。现有：%s" % (name, "、".join(x["name"] for x in state["members"])))
         if c["name"] not in (m["name"], who):
             ccs.append(c)
+    if m["name"] != "main" and me:
+        record_ask(d, who, m, args.message)
     via = reach_main(d, state, who, text, args.message) if to_inbox else deliver(d, state, m, text)
     summary = " ".join((args.summary or args.message).split())
     if len(summary) > CC_CHARS:
@@ -1811,7 +1820,7 @@ def cmd_board(args):
     recent = load_messages(d, BOARD_MESSAGES)
     if not args.text:
         done(group=state["group"], dir=d, members=rows, flow=load_flow(d).get("steps"),
-             recent_messages=recent or None, quota=q or None)
+             cloud=state.get("cloud") or None, recent_messages=recent or None, quota=q or None)
         return
     # Markdown: members table, then the workflow chain, recent messages, quota table.
     # Agents relay it as is, so it renders as tables in their chat.
@@ -1835,6 +1844,12 @@ def cmd_board(args):
         if r["model_changed"]:
             swapped.append("⚠ %s 的模型被换了：配置 %s，窗格里是 %s"
                            % (r["name"], r["model"], r["live_model"]))
+    for c in state.get("cloud") or []:
+        print("| %s |" % " | ".join(cell(x) for x in (
+            c["name"], "云端", "claude · %s" % (c.get("model") or "默认"), "", c["task"], "",
+            c["started"])))
+    for c in state.get("cloud") or []:
+        print("\n☁ %s 的进度在 %s" % (c["name"], c["url"]))
     for s in swapped:
         print("\n" + s)
     unread = inbox_unread(d)
@@ -1901,6 +1916,9 @@ def drop_members(d, state, names):
         state["members"].remove(m)
         tasks.pop(name, None)
         shutil.rmtree(outbox_dir(d, m), ignore_errors=True)
+        with edit_asks(d) as asks:
+            for k in [k for k in asks if name in k.split(">", 1)]:
+                del asks[k]
         out[name] = live
     store(d, state)
     store_tasks(d, tasks)
@@ -1916,6 +1934,12 @@ def need_main(state, what):
 def cmd_remove(args):
     d, state = need_state(args)
     need_main(state, "移除成员")
+    c = cloud_member(state, args.name)
+    if c:
+        state["cloud"].remove(c)
+        store(d, state)
+        done(removed=c["name"], note="只从组里去掉了。云端会话还在，归档或删除在 %s。" % c["url"])
+        return
     m = member(state, args.name)
     if not m:
         die("没有成员 %s。现有：%s" % (args.name, "、".join(x["name"] for x in state["members"])))
@@ -2620,6 +2644,502 @@ def cmd_review(args):
          note=None if status == "ready" else "审阅者未就绪：用 read 查看窗格内容并处理。")
 
 
+# ---------- wait / changes: what became of the work handed out ----------
+# `send` records who asked whom, when, and a snapshot of the project's files at that
+# moment. `wait` watches the askers' open requests until something happens; `changes`
+# compares the snapshot with the files as they were when the work was reported done.
+
+ASKS = os.path.join(".crew", "asks.json")
+WAIT_LOCK = os.path.join(".crew", "wait.lock")
+WAIT_POLL = 3
+WAIT_LIMIT = 60       # minutes
+IDLE_GRACE = 60       # idle this long without a finished turn: the message was not acted on
+TAIL_BYTES = 1500000  # of a transcript, enough to hold the end of its last turn
+SAID_CHARS = 1500
+HIDDEN_MAX = 40
+OUTCOME = {
+    "finished": "做完了一轮",
+    "interrupted": "这一轮被中断了",
+    "error": "这一轮以错误结束",
+    "idle": "空闲着，但没有看到它处理这条消息",
+    "needs_user": "在等用户处理窗格里的审批或选择框",
+    "stalled": "连接出错，停在提示符上",
+    "closed": "tmux 会话已经不在了",
+    "mail": "收件箱有新消息",
+}
+OVER = ("finished", "interrupted", "error", "idle", "closed")  # ends the request
+
+
+def load_asks(d):
+    try:
+        with open(os.path.join(d, ASKS)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+@contextlib.contextmanager
+def edit_asks(d):
+    """The recorded requests, written back on exit; `send` and `wait` may overlap."""
+    p = os.path.join(d, ASKS)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        asks = load_asks(d)
+        yield asks
+        with open(p + ".tmp", "w") as f:
+            json.dump(asks, f, ensure_ascii=False, indent=1)
+        os.replace(p + ".tmp", p)
+
+
+def ask_key(who, name):
+    return "%s>%s" % (who, name)
+
+
+def take_snapshot(d):
+    """(tree id or None, why not)."""
+    trees = [a.get(k) for a in load_asks(d).values() for k in ("base", "end")]
+    try:
+        return snapshot.take(d, keep=trees), None
+    except (snapshot.Error, OSError) as e:
+        return None, str(e)
+
+
+def record_ask(d, who, m, text):
+    """Before `who`'s message goes out to m. The starting snapshot stays when m is still
+    working on an earlier request of theirs: the new message continues it."""
+    old = load_asks(d).get(ask_key(who, m["name"])) or {}
+    going = old.get("base") and not old.get("reported") and (
+        pending(d, m) or busy_state(m, terminal.hook_records()) in ("忙", "等你处理"))
+    now = time.time()
+    base, why = (old["base"], None) if going else take_snapshot(d)
+    with edit_asks(d) as asks:
+        asks[ask_key(who, m["name"])] = {
+            "at": now, "text": clip_line(text, 200), "base": base, "base_error": why,
+            "base_at": old["base_at"] if going else now}
+
+
+def tail_rows(path):
+    with open(path, "rb") as f:
+        size = f.seek(0, 2)
+        f.seek(max(0, size - TAIL_BYTES))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    out = []
+    for l in lines[1 if size > TAIL_BYTES else 0:]:
+        try:
+            o = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(o, dict):
+            out.append(o)
+    return out
+
+
+def epoch(iso):
+    try:
+        return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return 0
+
+
+def turn_end(agent, sid):
+    """{"at", "kind", "said"} of the last turn that ended in this conversation, or None."""
+    path = transcript_file(agent, sid)
+    if not path:
+        return None
+    rows = tail_rows(path)
+    if agent == "claude":
+        rows = [o for o in rows if o.get("type") in ("user", "assistant") and not o.get("isSidechain")]
+        for i in range(len(rows) - 1, -1, -1):
+            o, msg = rows[i], rows[i].get("message") or {}
+            if o["type"] == "user":
+                if "[Request interrupted by user" in claude_text(msg.get("content"))[:200]:
+                    return {"at": epoch(o.get("timestamp")), "kind": "interrupted", "said": ""}
+                continue
+            if msg.get("stop_reason") in (None, "tool_use", "pause_turn"):
+                continue
+            said = [claude_text(r["message"].get("content")) for r in rows[:i + 1]
+                    if r["type"] == "assistant" and (r.get("message") or {}).get("id") == msg.get("id")]
+            return {"at": epoch(o.get("timestamp")),
+                    "kind": "error" if o.get("isApiErrorMessage") else "finished",
+                    "said": "\n".join(x for x in said if x.strip())}
+    elif agent == "codex":
+        for o in reversed(rows):
+            p = o.get("payload") or {}
+            if o.get("type") == "event_msg" and p.get("type") in ("task_complete", "turn_aborted"):
+                return {"at": epoch(o.get("timestamp")), "said": p.get("last_agent_message") or "",
+                        "kind": "finished" if p["type"] == "task_complete" else "interrupted"}
+    elif agent == "agy":
+        for o in reversed(rows):
+            if o.get("type") == "PLANNER_RESPONSE" and not o.get("tool_calls") \
+                    and o.get("status") in ("DONE", None):
+                return {"at": epoch(o.get("created_at")), "kind": "finished",
+                        "said": o.get("content") or ""}
+    return None
+
+
+def look(d, m, ask, records, seen):
+    """(outcome, final message) when m's pane and conversation show something its asker
+    should know, else (None, ""). `seen` remembers the last poll: one look is not enough,
+    a dialog may be answered at once and a queued message starts the next turn."""
+    state = busy_state(m, records)
+    text = capture(m["session"], 40)[1] if state == "忙" else ""
+    last = seen.get(m["name"])
+    seen[m["name"]] = (state, text)
+    if state == "离线":
+        return "closed", ""
+    if not last or last[0] != state:
+        return None, ""
+    if state == "等你处理":
+        return "needs_user", ""
+    if state == "忙" and (text != last[1] or any(
+            k in l for l in [l for l in text.splitlines() if l.strip()][-6:] for k in FOOTER_BUSY)):
+        return None, ""
+    if pending(d, m):
+        return None, ""
+    end = turn_end(m["agent"], member_session_id(m))
+    at = ask.get("at")
+    if end and (at is None or end["at"] >= int(at)):  # agy logs whole seconds
+        return end["kind"], end["said"]
+    if state != "空闲":  # a still screen that only mentions working
+        return None, ""
+    if stalled(m):
+        return "stalled", ""
+    if at is None or time.time() - at > IDLE_GRACE:
+        return "idle", ""
+    return None, ""
+
+
+def open_asks(d, who):
+    return [k.split(">", 1)[1] for k, a in load_asks(d).items()
+            if k.startswith(who + ">") and not a.get("reported")]
+
+
+def poll_asks(d, who, names, seen):
+    """One look at everyone `who` waits for: (events, names still being waited for).
+    What was already reported (a dialog still open, say) is not reported again."""
+    state, records = load(d), terminal.hook_records()
+    events, waiting = [], []
+    for name in names:
+        m, key = member(state, name), ask_key(who, name)
+        ask = load_asks(d).get(key) or {}
+        kind, said = look(d, m, ask, records, seen) if m else ("closed", "")
+        with edit_asks(d) as asks:
+            a = asks.setdefault(key, {"at": None, "text": ""})
+            if a.get("at") != ask.get("at"):  # a newer request came in meanwhile
+                kind = None
+            if not kind:
+                if name in seen and seen[name][0] == "忙":
+                    a.pop("told", None)
+            elif kind in OVER:
+                a["reported"] = time.time()
+            elif a.get("told") == kind:
+                kind = None
+            else:
+                a["told"] = kind
+        if kind in OVER and ask.get("base"):
+            end = take_snapshot(d)[0]
+            with edit_asks(d) as asks:
+                if asks[key].get("at") == ask.get("at"):
+                    asks[key]["end"] = end
+        if kind not in OVER:
+            waiting.append(name)
+        if kind:
+            e = {"name": name, "event": kind, "note": OUTCOME[kind]}
+            if ask.get("text"):
+                e["asked"] = ask["text"]
+            if said.strip():
+                e["said"] = clip(said.strip(), SAID_CHARS)
+            if kind in OVER and ask.get("base"):
+                e["see_changes"] = "crew changes " + name
+            events.append(e)
+    return events, waiting
+
+
+def cmd_wait(args):
+    d, state = need_state(args)
+    if args.deliver:
+        return deliver_outcomes(d, args)
+    who = caller(state, state["group"])[0]
+    if who == "guest":
+        die(GUEST % (state["group"], member(state, "main")["agent"], os.path.join(d, STATE)))
+    if args.notify:
+        return start_notifier(d, who, args)
+    for n in args.names:
+        if not member(state, n):
+            die("没有成员 %s。现有：%s" % (n, "、".join(x["name"] for x in state["members"])))
+        if n in (who, "main"):
+            die("wait 只能等别的成员，不能等自己或 main。")
+    names = list(dict.fromkeys(args.names)) or open_asks(d, who)
+    if not names:
+        die("没有在等的事：你用 send 交办的都已有结果。要等某个成员手上的活，写上它的名称。")
+    if args.names:  # asked for by name: wait again even if the last request was reported
+        with edit_asks(d) as asks:
+            for n in names:
+                if asks.get(ask_key(who, n), {}).get("reported"):
+                    asks[ask_key(who, n)] = {"at": None, "text": ""}
+    until, seen, events = time.time() + args.minutes * 60, {}, []
+    while True:
+        new, names = poll_asks(d, who, names, seen)
+        events += new
+        if who == "main" and inbox_unread(d):
+            events.append({"name": "main", "event": "mail", "note": OUTCOME["mail"]})
+        urgent = any(e["event"] not in ("finished", "idle") for e in new) or (
+            events and events[-1]["event"] == "mail")
+        if events and (urgent or not args.all or not names):
+            break
+        if time.time() > until:
+            break
+        time.sleep(WAIT_POLL)
+    done(events=events, waiting_for=names, timed_out=not events,
+         note="还在等：%s。处理完这些结果后再运行一次 wait。" % "、".join(names) if names else None)
+
+
+def start_notifier(d, who, args):
+    """Leave a detached process that messages main about every outcome: for a main that is
+    not woken when a background command of its own ends (Codex, agy)."""
+    if who != "main":
+        die("只有 main 能用 --notify。")
+    if args.names or args.all:
+        die("--notify 会通知所有交办过的事，不能和成员名称或 --all 一起用。")
+    os.makedirs(os.path.join(d, ".crew"), exist_ok=True)
+    with open(os.path.join(d, WAIT_LOCK), "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            done(notifying=True, note="已经在后台盯着了，新交办的事也会算进去。")
+            return
+    if not open_asks(d, who):
+        die("没有在等的事。先用 send 交办，再运行 wait --notify。")
+    subprocess.Popen([sys.executable, CREW_PY, "wait", "--deliver", "--minutes", str(args.minutes),
+                      "--dir", d], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, cwd=d)
+    done(notifying=True, waiting_for=open_asks(d, who),
+         note="已在后台盯着，每有结果就发消息给你；全部有结果后自动结束。")
+
+
+def deliver_outcomes(d, args):
+    with open(os.path.join(d, WAIT_LOCK), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        until, seen = time.time() + args.minutes * 60, {}
+        while time.time() < until:
+            names = open_asks(d, "main")
+            if not names:
+                return
+            for e in poll_asks(d, "main", names, seen)[0]:
+                text = "[from crew-wait %s] %s %s。" % (time.strftime("%H:%M"), e["name"], e["note"])
+                if e.get("asked"):
+                    text += "交办的是「%s」。" % e["asked"]
+                if e.get("said"):
+                    text += "\n它最后说：\n" + e["said"]
+                if e.get("see_changes"):
+                    text += "\n（%s 看它改了什么）" % e["see_changes"]
+                tell_main(d, text)
+            time.sleep(WAIT_POLL)
+
+
+def tell_main(d, text):
+    state = load(d)
+    main, thread = member(state, "main"), os.environ.get("CODEX_THREAD_ID")
+    if alive(main["session"]):
+        return deliver(d, state, main, text)
+    if main["agent"] == "codex" and thread:  # inherited from the main that asked to be told
+        rc, out = run("codex", "queue", "--thread", thread, "--message", text)
+        if rc == 0 and out.startswith("Queued message"):
+            return "codex-queue"
+    if main["agent"] == "agy":
+        via = silent(d, state, main, text)
+        if via:
+            return via
+    return reach_main(d, state, "crew-wait", text, text)
+
+
+def cmd_changes(args):
+    d, state = need_state(args)
+    m = member(state, args.name)
+    if not m:
+        die("没有成员 %s。现有：%s" % (args.name, "、".join(x["name"] for x in state["members"])))
+    asks, who = load_asks(d), caller(state, state["group"])[0]
+    mine = [asks.get(ask_key(w, m["name"])) for w in (who, "main")]
+    mine += sorted((a for k, a in asks.items() if k.endswith(">" + m["name"])),
+                   key=lambda a: a.get("at") or 0, reverse=True)
+    ask = next((a for a in mine if a and a.get("base")), None)
+    if not ask:
+        why = next((a["base_error"] for a in mine if a and a.get("base_error")), None)
+        die("没有 %s 的起点快照%s。起点在用 send 交办时记录，直接在它窗格里说的活没有。"
+            % (m["name"], "（%s）" % why if why else ""))
+    now = args.now or not ask.get("end")
+    try:
+        end = snapshot.take(d, keep=[a.get(k) for a in asks.values() for k in ("base", "end")]) \
+            if now else ask["end"]
+        until = time.time() if now else ask["reported"]
+        rows, hidden = snapshot.changed(d, ask["base"], end, ask["base_at"], until)
+        text = snapshot.patch(d, ask["base"], end, hidden)
+        colored = snapshot.patch(d, ask["base"], end, hidden, color=True) if args.open else b""
+    except (snapshot.Error, OSError) as e:
+        die("比较失败：%s" % e)
+    if args.text:
+        sys.stdout.write(text.decode("utf-8", "replace"))
+        return
+    folder = os.path.join(d, ".crew", "changes")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, m["name"] + ".patch")
+    with open(path, "wb") as f:
+        f.write(text)
+    others = sorted({k.split(">", 1)[1] for k, a in asks.items()
+                     if k.split(">", 1)[1] != m["name"] and a.get("at")
+                     and a["at"] < until and (a.get("reported") or time.time()) > ask["base_at"]})
+    shown = None
+    if args.open and rows:
+        with open(path + ".ansi", "wb") as f:
+            f.write(colored)
+        tty = client_tty(m["session"])
+        try:
+            shown = terminal.show_patch(tty, path, path + ".ansi", "%s 的改动" % m["name"],
+                                        detached()) if tty else None
+        except terminal.Error as e:
+            die(str(e))
+        if not shown:
+            die("%s 的窗格不可见，没法在它旁边打开。改动已存到 %s。" % (m["name"], path))
+    done(name=m["name"], asked=ask.get("text"), since=snapshot.clock(ask["base_at"]),
+         until="现在" if now else snapshot.clock(until), files=rows, patch=path, opened_in=shown,
+         changed_without_diff=hidden[:HIDDEN_MAX] or None,
+         more_without_diff=max(0, len(hidden) - HIDDEN_MAX) or None, also_working=others or None,
+         note=("这是项目目录在这段时间里的全部改动，%s你或用户同时改的也在里面。"
+               % ("%s 同期也在干活，它们和" % "、".join(others) if others else "")) if rows or hidden
+         else "这段时间里项目文件没有变化。")
+
+
+# ---------- cloud: Claude Code sessions that run on Anthropic's machines ----------
+# Not members: no pane, no tmux session. `claude --cloud` starts one, `claude -p --cloud
+# <id>` adds a message. The CLI cannot read one back.
+
+CLOUD_RULES = ("\n\n[crew] 你是协作组「%s」的云端成员 %s，联系不上其他组员，也看不到他们本机的改动。"
+               "结论写在最后一条消息里：做了什么、怎么验证的、还有什么没做。改了文件就在同一条消息里"
+               "附上完整的 git diff。除非上面明确要求，不要推送、不要开 PR。")
+CLOUD_READ = ("crew 读不到云端的进度和结果。main 是 Claude 且有 claude-code-remote 的 list_events "
+              "工具时，用 session_id 读取；没有就请用户打开 url 看。")
+
+
+def cloud_plan(d):
+    """What starting a cloud session from d would send, for the user to approve."""
+    rc, top = run("git", "-C", d, "rev-parse", "--show-toplevel")
+    if rc != 0 or run("git", "-C", d, "rev-parse", "--verify", "-q", "HEAD")[0] != 0:
+        die("云端成员需要一个至少有一次提交的 git 仓库，%s 不是。" % d)
+
+    def git(*argv):
+        return run("git", "-C", top, *argv)[1]
+    remote = re.sub(r"//[^/@]*@", "//", git("remote", "get-url", "origin"))
+    github = bool(re.search(r"github\.com[:/]", remote))
+    rows = git("status", "--porcelain").splitlines()
+    plan = {"repository": top, "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+            "remote": remote or None,
+            "head_is_pushed": bool(git("branch", "-r", "--contains", "HEAD")) if remote else None,
+            "uncommitted_files": sum(not r.startswith("??") for r in rows),
+            "untracked_files": sum(r.startswith("??") for r in rows)}
+    upload = ("把整个本地仓库打包上传到 Anthropic：所有分支的历史，加上已跟踪文件的未提交改动。"
+              "未跟踪的文件不上传")
+    plan["what_is_sent"] = (
+        "云端从 GitHub 克隆当前分支，没推送的内容看不到；如果 Claude 没有这个仓库的 GitHub 权限，"
+        "就改为" + upload if github else upload)
+    return plan
+
+
+def start_cloud(d, name, model, task, timeout=120):
+    """Run `claude --cloud` (it insists on a terminal) in a throwaway tmux session.
+    Returns (session id, url, what the CLI printed)."""
+    box = "%s-cloud-%s" % (load(d)["group"], name)
+    if alive(box):
+        die("tmux 会话 %s 已存在，可能上次启动还没结束。" % box)
+    path = os.path.join(d, ".crew", "cloud-%s.txt" % name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(task)
+    cmd = "unset -m 'CMUX_*'; claude %s--cloud \"$(<%s)\"; echo CREW_RC=$?; sleep 30" % (
+        "--model %s " % shlex.quote(model) if model else "", shlex.quote(path))
+    rc, out = tmux("new-session", "-d", "-s", box, "-x", "200", "-y", "50", "-c", d,
+                   "/bin/zsh", "-lic", cmd)
+    if rc != 0:
+        die("tmux 会话启动失败：%s" % out)
+    until, presses, text = time.time() + timeout, 0, ""
+    try:
+        while time.time() < until:
+            time.sleep(1)
+            rc, now = tmux("capture-pane", "-p", "-J", "-t", "=%s:" % box)
+            if rc != 0:
+                break
+            text = now
+            if re.search(r"trust (this folder|the contents|this directory|the files)", text, re.I):
+                if presses >= 4:
+                    break
+                keys(box, trust_key(text))
+                presses += 1
+                continue
+            end = re.search(r"^CREW_RC=(\d+)", text, re.M)
+            if end:
+                sid = re.search(r"\bsession_[0-9A-Za-z]+", text)
+                said = [l.strip() for l in text[:end.start()].splitlines() if l.strip()]
+                if end.group(1) == "0" and sid:
+                    return sid.group(0), "https://claude.ai/code/" + sid.group(0), said
+                die("云端会话没有建成：%s" % " / ".join(said[-8:]))
+    finally:
+        if alive(box):
+            tmux("kill-session", "-t", "=" + box)
+        os.unlink(path)
+    die("claude --cloud 没有给出会话（先到 claude.ai/code 看看是否已经建了）。最后的屏幕：%s"
+        % " / ".join(l.strip() for l in text.splitlines() if l.strip())[-600:])
+
+
+def cmd_cloud(args):
+    d, state = need_state(args)
+    if not args.name:
+        done(cloud=state.get("cloud") or [], how_to_read=CLOUD_READ if state.get("cloud") else None)
+        return
+    need_main(state, "开云端成员")
+    if not args.task:
+        die("写上要交给它的任务：cloud <名称> \"<任务>\"。")
+    new_session(state, args.name)  # same naming rules, and no clash with a member
+    if not installed("claude"):
+        die("云端成员需要本机装有 claude 并登录 claude.ai 账号。")
+    plan = cloud_plan(d)
+    if not args.yes:
+        done(needs_confirmation=True, plan=plan,
+             note="还没有启动。把 what_is_sent、仓库和没推送、没提交的情况告诉用户；"
+                  "它计入用户的 Claude 用量。用户同意后加 --yes 再运行一次。")
+        return
+    sid, url, said = start_cloud(d, args.name, args.model,
+                                 args.task + CLOUD_RULES % (state["group"], args.name))
+    c = {"name": args.name, "agent": "claude", "model": args.model, "session_id": sid, "url": url,
+         "started": time.strftime("%Y-%m-%d %H:%M"), "task": clip_line(args.task, 200)}
+    state = load(d)
+    state.setdefault("cloud", []).append(c)
+    store(d, state)
+    log_message(d, "main", args.name, [], "cloud", args.task)
+    done(**c, cli_output=said, how_to_read=CLOUD_READ)
+
+
+def cloud_member(state, name):
+    return next((c for c in state.get("cloud") or [] if c["name"] == name), None)
+
+
+def send_cloud(d, c, who, args):
+    if args.cc:
+        die("发给云端成员时不能用 --cc。")
+    rc, out = run("claude", "-p", "--cloud", c["session_id"], "--output-format", "json",
+                  stdin="[from %s %s] %s" % (who, time.strftime("%H:%M"), args.message))
+    try:
+        r = json.loads(out)
+    except ValueError:
+        r = {}
+    if rc != 0 or not r.get("ok"):
+        die("没有送到云端成员 %s：%s" % (c["name"], r.get("error") or out or "claude 没有说明原因"))
+    log_message(d, who, c["name"], [], "cloud", args.summary or args.message)
+    done(sent_to=c["name"], sender=who, via="cloud", url=c["url"], how_to_read=CLOUD_READ)
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="crew")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2742,6 +3262,37 @@ def build_parser():
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_watch)
 
+    s = sub.add_parser("wait", help="block until a member you sent work to finishes, needs the user, "
+                                    "or stops; run it in the background")
+    s.add_argument("names", nargs="*", metavar="NAME",
+                   help="default: everyone with an open request of yours")
+    s.add_argument("--all", action="store_true", help="return once all have finished, not the first")
+    s.add_argument("--minutes", type=float, default=WAIT_LIMIT, help="give up after (default %d)" % WAIT_LIMIT)
+    s.add_argument("--notify", action="store_true",
+                   help="main: return at once and get a message for every outcome")
+    s.add_argument("--deliver", action="store_true", help=argparse.SUPPRESS)  # the --notify process
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("changes", help="what changed in the project since a member was given its work")
+    s.add_argument("name")
+    s.add_argument("--open", action="store_true", help="show the diff beside the member's pane")
+    s.add_argument("--now", action="store_true",
+                   help="compare with the files as they are now, not as when the work was reported")
+    s.add_argument("--text", action="store_true", help="print the diff instead of JSON")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_changes)
+
+    s = sub.add_parser("cloud", help="main: hand a task to a Claude Code cloud session; "
+                                     "without arguments, list them")
+    s.add_argument("name", nargs="?")
+    s.add_argument("task", nargs="?")
+    s.add_argument("--model", help="default: the CLI's")
+    s.add_argument("--yes", action="store_true",
+                   help="start it (default: only show what would be uploaded)")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_cloud)
+
     s = sub.add_parser("board", help="every member: busy or idle, current and scheduled tasks")
     s.add_argument("--text", action="store_true", help="a readable table instead of JSON")
     s.add_argument("--no-quota", action="store_true", help="skip the remaining-quota column")
@@ -2799,7 +3350,7 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
-    if args.fn not in (cmd_flush, cmd_transcript):  # transcript must not write anything
+    if args.fn not in (cmd_flush, cmd_transcript) and not getattr(args, "deliver", False):  # transcript must not write anything
         register_agy(args)
     args.fn(args)
 

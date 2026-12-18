@@ -12,6 +12,7 @@
 | agy | `agy agentapi send-message` 直接送进对话，不碰输入框；agy 窗格不显示收到的原文，crew 在该窗格的 tmux 状态栏提示一行 | `agentapi` |
 | Claude，以及上面两种方式不可用时 | 只在对方输入框为空、且 8 秒内没人在该窗格按键时才打字提交 | `typed` |
 | Claude 成员在 cmux 里，而输入框被占用；或不在 tmux 里的 Claude main | 经 cmux 的 agent 消息送达，不碰输入框（见 `references/cmux.md`） | `cmux` |
+| 云端成员 | `claude -p --cloud <会话>` 追加一条消息（见 `references/cloud.md`） | `cloud` |
 
 - 输入框有内容或有人在打字时返回 `via: "queued"`：消息存进 `<项目>/.crew/outbox/<成员>/`，后台进程每 2 秒检查一次，空出来就按顺序发出，对方窗格的状态栏会提示有消息在等。30 分钟仍发不出就移到 `outbox/<成员>/expired/`。不需要重发。
 - `via: "left_in_box"`：粘贴的瞬间用户刚好开始打字，消息留在输入框里没按回车，由用户决定发不发。

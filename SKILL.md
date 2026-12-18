@@ -1,8 +1,8 @@
 ---
 name: crew
-description: Split the current cmux or iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session; members message each other, open a read-only reviewer beside a conversation it suspects of hallucinating (cross-CLI: it reads the other agent's transcript and comments in its own pane), read each CLI's remaining quota and recommend a model per task from quota, a leaderboard snapshot and personal preferences, and save and restore the whole group with its conversations. macOS with cmux or iTerm2. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, have opus check for hallucinations, which model for frontend, show quota, save or restore the crew. 在 cmux 或 iTerm2 分屏新开 tmux 里的 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，开只读审阅者检查对话里的幻觉（可跨 CLI 读取原对话），读取三家额度并按任务推荐模型，保存与一键恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
+description: Split the current cmux or iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session. Members message each other; wait for one to finish and see what it changed; hand a task to a Claude Code cloud session; open a read-only reviewer that checks a conversation for hallucinations, across CLIs; read each CLI's remaining quota and recommend a model per task; save and restore the whole group with its conversations. macOS. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, which model for frontend, show quota, save or restore the crew. 在 cmux 或 iTerm2 分屏新开 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，等成员做完并看它改了什么，把任务交给云端，开只读审阅者查幻觉，读取额度并推荐模型，保存与恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、等它做完告诉我、看看它改了什么、放到云端跑、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
 version: 2.1.0
-argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | log | inbox | remove <name> | prune | review <model> [effort] | transcript | models | advise <task> | quota | rankings | board | task | flow | watch | status | whoami | save | restore | doctor]"
+argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | wait [name] | changes <name> | cloud <name> <task> | log | inbox | remove <name> | prune | review <model> [effort] | transcript | models | advise <task> | quota | rankings | board | task | flow | watch | status | whoami | save | restore | doctor]"
 allowed-tools:
   - Bash(python3 ~/.claude/skills/crew/scripts/crew.py *)
   - Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/crew.py *)
@@ -60,6 +60,8 @@ python3 $CREW <子命令> ...
 |---|---|
 | `references/review.md` | 用户要审阅对话（`review`）或导出对话（`transcript`） |
 | `references/models.md` | 推荐模型的规则细节、改个人偏好、看或更新排行榜（`rankings`） |
+| `references/work.md` | 交办之后等结果、看成员改了什么（`wait`、`changes`）的细节 |
+| `references/cloud.md` | 用户要把任务放到云端跑（`cloud`）。**启动前必读** |
 | `references/messaging.md` | 投递方式的细节、agy 通道登记、跨组发消息 |
 | `references/save-restore.md` | 保存、恢复出问题，或用户问细节、已知限制 |
 | `references/cmux.md` | 在 cmux 里使用：侧栏、通知、消息和恢复的差别，或 cmux 里出问题 |
@@ -105,7 +107,7 @@ python3 $CREW read --name design --lines 80
 ```
 
 - `send` 会自动加上 `[from <发送者> <时:分>]` 前缀，支持多行。时间是发出时间：排队的消息可能晚到，收件方据此判断先后，旧消息与更新的消息矛盾时以更新的为准。
-- 发完消息对方需要时间处理；用 `read` 查看结果。还在生成时过一会儿再读，不要连续快速轮询。
+- 发完消息对方需要时间处理：用 `wait` 等结果（见下），不要反复 `read` 轮询。
 - 发给不在 tmux 里的 main（没 restore 过时的常态）的消息存进 main 的收件箱（`via: "inbox"`），`--cc main` 也一样；发给其他不在 tmux 里的成员会报错。
 
 ### 投递与点对点（要点）
@@ -114,6 +116,21 @@ python3 $CREW read --name design --lines 80
 - 组员之间直接对接，main 只看结论：交接、发现、修法直接发给负责的成员；需要 main 知道的结论用 `--cc main` 抄送一句（`--summary` 指定这一句）；需要用户或 main 决定的事（范围、例外、花钱、有风险的操作）仍先问 main。
 - `python3 $CREW log --text` 看谁跟谁说了什么（最近 20 条，`--with <成员>` 只看涉及某人的）。
 - 各投递方式的细节、agy 通道登记、跨组发消息（`--dir`）见 `references/messaging.md`。
+
+## wait / changes：等结果、看改动
+
+交办之后这样做，不要反复 `read`：
+
+- **你是 Claude**：用后台命令（Bash 的 `run_in_background`）运行 `python3 $CREW wait`，然后结束这一轮。有成员做完、要用户处理或停住时命令退出，你会被自动叫醒。`--all` 等全部做完。
+- **你是 Codex 或 agy，并且是 main**：运行 `python3 $CREW wait --notify`，然后结束这一轮。结果会以 `[from crew-wait 时:分]` 消息发给你。
+- 返回的 `events` 里有每个成员的结果（`event`）和它最后说的话（`said`）。`needs_user` 是窗格里有审批或选择框，告诉用户去处理；`interrupted` 是用户中断的，先问用户，不要自动重发。`finished` 只表示一轮结束，先看 `said` 再判断任务是否完成。
+- 验收时运行 `python3 $CREW changes <成员>`：列出交办以来改了哪些文件，diff 存成文件。用户想看就加 `--open`，在它旁边打开。共用一个目录，同期其他人的改动也在里面（见 `also_working`），不要全算在它头上。
+
+所有 `event` 的含义、选项和限制见 `references/work.md`。
+
+## cloud：把任务交给云端的 Claude
+
+`python3 $CREW cloud <名称> "<任务>"` 只列出会上传什么，不启动。**它会把代码发到本机之外并计入用户用量：把 `plan` 告诉用户，得到明确同意后才加 `--yes`。** 用户没提云端时不要主动改用。执行前先读 `references/cloud.md`。
 
 ## inbox / remove / prune：收件箱与成员管理
 

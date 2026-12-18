@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 
 ITERM = "/Applications/iTerm.app"
 CMUX_APP = "/Applications/cmux.app"
@@ -357,6 +358,22 @@ def name_pane(tty, title):
     s = surface_at(tty)
     if s:
         cmux("rename-tab", "--workspace", s["workspace"], "--surface", s["id"], title)
+
+
+def show_patch(tty, patch, colored, title, detached=False):
+    """Show a diff beside the pane at tty: cmux's diff viewer, or `less` in an iTerm2
+    split (`colored`: the same diff with terminal colours). The terminal's name or None."""
+    s = surface_at(tty)
+    if s:
+        for _ in range(4):  # cmux 0.65 now and then drops this connection, opening nothing
+            rc, out = cmux("diff", patch, "--title", title, "--focus", "false", *_where(s))
+            if rc == 0 or "Broken pipe" not in out:
+                break
+            time.sleep(0.5)
+        if rc != 0:
+            raise Error("cmux 打不开改动视图：" + out)
+        return "cmux"
+    return split(tty, "h", ["/usr/bin/less", "-R", colored], detached=detached)
 
 
 def of(tty):
