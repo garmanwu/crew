@@ -87,12 +87,72 @@ def find_dir(start):
         d = parent
 
 
-def load(d):
+class BadState(ValueError):
+    """A group file that crew did not write."""
+
+
+# What crew itself writes in each field. A member's name becomes a folder and a tmux
+# target; its model, effort and ids become arguments of its CLI.
+PLAIN = {"name": r"[a-z0-9][a-z0-9-]*", "session": r"[A-Za-z0-9_][A-Za-z0-9_-]*",
+         "model": r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]*", "effort": r"[a-z]+",
+         "session_id": r"[A-Za-z0-9][A-Za-z0-9_.:-]*"}
+
+
+def checked(state, p):
+    """The group file's content if every field is in the form crew writes, else BadState.
+    A file from elsewhere (a cloned repository) could otherwise put a path of its own
+    into a delete or a copy, or an option of its own into an agent's command line."""
+    def bad(what):
+        raise BadState("%s 里的 %s 不是 crew 写出的格式。这个文件可能被改过或来自别处："
+                       "确认来源后改正它，或删掉它重新建组。" % (p, what))
+
+    def plain(v, pattern):
+        return isinstance(v, str) and re.fullmatch(pattern, v)
+
+    if not isinstance(state, dict) or not isinstance(state.get("members"), list):
+        bad("内容")
+    for k, pattern in (("group", PLAIN["session"]), ("id", r"[A-Za-z0-9_-]+")):
+        if state.get(k) is not None and not plain(state[k], pattern):
+            bad(k)
+    if not isinstance(state.get("retired") or [], list):
+        bad("retired")
+    for m in state["members"] + (state.get("retired") or []):
+        if not isinstance(m, dict) or not plain(m.get("name"), PLAIN["name"]):
+            bad("成员名称")
+        if m.get("agent") not in ("codex", "agy", "claude"):
+            bad("%s 的 agent" % m["name"])
+        for k in ("session", "model", "effort", "session_id"):
+            if m.get(k) is not None and not plain(m[k], PLAIN[k]):
+                bad("%s 的 %s" % (m["name"], k))
+        servers = m.get("mcp_approve") or []
+        if not isinstance(servers, list) or not all(plain(s, r"[A-Za-z0-9_-]+") for s in servers):
+            bad("%s 的 mcp_approve" % m["name"])
+    return state
+
+
+def read_state(d):
+    """The group file of folder d, checked; None without one. BadState when it is not
+    one crew wrote."""
     p = os.path.join(d, STATE)
     if not os.path.exists(p):
         return None
     with open(p) as f:
-        return json.load(f)
+        return checked(json.load(f), p)
+
+
+def load(d):
+    try:
+        return read_state(d)
+    except BadState as e:
+        die(str(e))
+
+
+def ours(d, path):
+    """Whether a path on record is where crew keeps cards and exports: this project's
+    .crew/ or the roster's store."""
+    real = os.path.realpath(path)
+    return any(real.startswith(os.path.realpath(root) + os.sep)
+               for root in (os.path.join(d, ".crew"), roster.home()))
 
 
 def store(d, state):
@@ -3146,7 +3206,7 @@ def cmd_roster(args):
         added = []
         for d in roster.scan(args.scan or []):
             try:
-                st = load(d)
+                st = read_state(d)
                 roster.sync(d, st)
                 added.append({"group": st["group"], "dir": d, "members": len(st["members"])})
             except (ValueError, KeyError, TypeError):
@@ -3395,7 +3455,8 @@ def handover(d, name, old):
     tell it so."""
     was = "%s %s" % (old["agent"], old.get("model") or "")
     card, arch, t = old.get("card"), old.get("archive"), ""
-    if card and os.path.exists(card):
+    # only files crew put there: the record comes from the group file
+    if card and ours(d, card) and os.path.exists(card):
         os.makedirs(os.path.join(d, CARDS), exist_ok=True)
         shutil.copyfile(card, card_file(d, name))
         t += ("你接替的是 %s 离开的同名成员（原来是 %s）。先读它留下的交接卡 %s：你对这个角色的了解只有这张卡。"
@@ -3403,7 +3464,7 @@ def handover(d, name, old):
               % (old.get("left", "之前"), was.strip(), card_file(d, name)))
     else:
         t += "你接替的是 %s 离开的同名成员（原来是 %s），它没有留下交接卡。" % (old.get("left", "之前"), was.strip())
-    if arch and os.path.exists(arch):
+    if arch and ours(d, arch) and os.path.exists(arch):
         dst = os.path.join(d, ".crew", "archive", name + ".md")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(arch, dst)

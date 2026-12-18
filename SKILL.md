@@ -1,14 +1,14 @@
 ---
 name: crew
 description: Split the current cmux or iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session. Members message each other; wait for one to finish and see what it changed; open a read-only reviewer that checks a conversation for hallucinations, across CLIs; read each CLI's remaining quota and recommend a model per task; save and restore the whole group with its conversations; keep a roster of all members, retire one with a handover card, rehire it later. macOS. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, which model for frontend, show quota, save or restore the crew. 在 cmux 或 iTerm2 分屏新开 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，等成员做完并看它改了什么，开只读审阅者查幻觉，读取额度并推荐模型，保存与恢复整组，查看通讯录，让成员带交接卡退役、以后再接手。用户运行 /crew，或说新开一个 agent、给 design 发消息、等它做完告诉我、看看它改了什么、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组、看通讯录、让 design 退役或回来时使用。
-version: 3.0.1
+version: 3.0.2
 argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | wait [name] | changes <name> | log | inbox | remove <name> | roster | role [text] | card [name] | retire <name> | rehire <name> | review <model> [effort] | transcript | models | advise <task> | quota | board | task | flow | watch | status | whoami | save | restore | doctor]"
 allowed-tools:
   - Bash(python3 ~/.claude/skills/crew/scripts/crew.py *)
   - Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/crew.py *)
 metadata:
   openclaw:
-    emoji: "🧑‍🤝‍🧑"
+    emoji: "👥"
     homepage: https://github.com/garmanwu/crew
     os: ["macos"]
     requires:

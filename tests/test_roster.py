@@ -545,3 +545,77 @@ class Delete(RosterTest):
         self.assertEqual(self.run_plain("roster", "--forget", "g/nobody")[0], 1)
         r = json.loads(self.run_plain("roster", "--forget", self.d)[1])    # by folder: the whole group
         self.assertEqual(len(r["forgotten"]), 4)
+
+
+class Foreign(RosterTest):
+    """A group file crew did not write, as a cloned repository could carry, is refused
+    before anything acts on it; paths on record are used only inside crew's own folders."""
+    def setUp(self):
+        super().setUp()
+        self.group(("main", "claude", "opus", {}), ("ada", "codex", "gpt-6.3-astra", {"session_id": "0a1b-2c"}))
+
+    def rewrite(self, change):
+        p = os.path.join(self.d, ".crew.json")
+        with open(p, encoding="utf-8") as f:
+            state = json.load(f)
+        change(state)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    def test_what_crew_writes_is_accepted(self):
+        self.rewrite(lambda s: s["members"][1].update(model="claude-opus-5-5[1m]", mcp_approve=["linear", "my_db"]))
+        self.assertEqual(crew.read_state(self.d)["members"][1]["name"], "ada")
+
+    def test_fields_that_are_not_plain_are_refused(self):
+        for where, field, value in (
+                ("member", "name", "../../x"), ("member", "name", "A b"), ("member", "agent", "sh"),
+                ("member", "model", "--dangerously-skip"), ("member", "effort", "high -x"),
+                ("member", "session_id", "a b"), ("member", "session", "g:0.1"),
+                ("member", "mcp_approve", ['x.command="sh"']), ("member", "mcp_approve", "x"),
+                ("group", "group", "../up"), ("group", "id", "../../up"), ("group", "members", {})):
+            good = json.dumps(crew.read_state(self.d))
+            self.rewrite(lambda s: (s["members"][1] if where == "member" else s).update({field: value}))
+            with self.assertRaises(crew.BadState, msg="%s=%r" % (field, value)):
+                crew.read_state(self.d)
+            code, out = self.run_cmd("remove", "ada", "--forget")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            with open(os.path.join(self.d, ".crew.json"), "w", encoding="utf-8") as f:
+                f.write(good)
+
+    def test_a_retired_record_is_checked_too(self):
+        self.rewrite(lambda s: s.update(retired=[{"name": "../x", "agent": "codex"}]))
+        with self.assertRaises(crew.BadState):
+            crew.read_state(self.d)
+
+    def test_roster_folders_take_plain_names_only(self):
+        outside = os.path.join(self.home.name, "precious")
+        os.makedirs(outside)
+        for gid, name in (("..", "precious"), ("g1", ".."), ("g1", "a/b"), ("", "x"), ("g1", None)):
+            with self.assertRaises(roster.Error):
+                roster.kept(gid, name)
+            with self.assertRaises(roster.Error):
+                roster.drop_kept(gid, name)
+        self.assertTrue(os.path.isdir(outside))
+        self.assertTrue(roster.kept("0123456789ab", "web-server").endswith(os.path.join("0123456789ab", "web-server")))
+
+    def test_a_card_or_export_outside_crews_folders_is_not_handed_over(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as other:
+            secret = os.path.join(other, "id_rsa")
+            with open(secret, "w") as f:
+                f.write("PRIVATE")
+            text = crew.handover(self.d, "ada", {"agent": "codex", "model": "m", "card": secret, "archive": secret})
+            self.assertIn("没有留下交接卡", text)
+            self.assertFalse(os.path.exists(crew.card_file(self.d, "ada")))
+            self.assertFalse(os.path.exists(os.path.join(self.d, ".crew", "archive", "ada.md")))
+            # the project's own .crew/ and the roster's store are where crew keeps them
+            mine = os.path.join(self.d, ".crew", "cards", "old.md")
+            os.makedirs(os.path.dirname(mine))
+            with open(mine, "w", encoding="utf-8") as f:
+                f.write(CARD)
+            kept = os.path.join(roster.keep("g1", "ada"), "conversation-0a1b.md")
+            with open(kept, "w", encoding="utf-8") as f:
+                f.write("## 第 1 轮\n")
+            text = crew.handover(self.d, "ada", {"agent": "codex", "model": "m", "card": mine, "archive": kept})
+            self.assertIn("先读它留下的交接卡", text)
+            self.assertTrue(os.path.exists(os.path.join(self.d, ".crew", "archive", "ada.md")))

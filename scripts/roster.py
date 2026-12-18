@@ -145,14 +145,23 @@ def add_history(d, name, members, gid=None):
 
 def keep(gid, name):
     """Folder holding what a member leaves behind (card, archived conversation)."""
-    p = os.path.join(home(), KEEP, gid, name)
+    p = kept(gid, name)
     os.makedirs(p, exist_ok=True)
     return p
 
 
+def kept(gid, name):
+    """The folder holding what one member left behind. Refuses an id or a name that is
+    not a plain word, so nothing outside the store is ever moved or removed."""
+    for part in (gid, name):
+        if not re.fullmatch(r"[\w-]+", part or ""):
+            raise Error("通讯录里的组或成员名称不对：%r。" % (part,))
+    return os.path.join(home(), KEEP, gid, name)
+
+
 def archive_path(gid, name, sid):
     """Where the export of conversation sid of this member is kept."""
-    return os.path.join(home(), KEEP, gid, name, "conversation-%s.md" % sid[:8])
+    return os.path.join(kept(gid, name), "conversation-%s.md" % re.sub(r"[^\w-]", "", sid)[:8])
 
 
 def everyone(book=None):
@@ -167,7 +176,7 @@ def everyone(book=None):
 
 
 def drop_kept(gid, name):
-    shutil.rmtree(os.path.join(home(), KEEP, gid, name), ignore_errors=True)
+    shutil.rmtree(kept(gid, name), ignore_errors=True)
 
 
 def find(key):
@@ -213,7 +222,7 @@ def delete(gid, name=None, up=lambda g, m: False):
         box = os.path.join(home(), TRASH, tid)
         os.makedirs(os.path.join(box, "files"))
         for e in entries:
-            src = os.path.join(home(), KEEP, gid, e["name"])
+            src = kept(gid, e["name"])
             if os.path.isdir(src) and not os.path.exists(os.path.join(box, "files", e["name"])):
                 shutil.move(src, os.path.join(box, "files", e["name"]))
         try:
@@ -252,7 +261,8 @@ def restore(tid):
                     g.setdefault("history", []).append(e["record"])
             elif (g.get("hidden") or {}).get(e["name"]) == e["sid"]:
                 del g["hidden"][e["name"]]
-            src, dst = os.path.join(box, "files", e["name"]), os.path.join(home(), KEEP, gid, e["name"])
+            dst = kept(gid, e["name"])
+            src = os.path.join(box, "files", e["name"])
             if os.path.isdir(src) and not os.path.exists(dst):
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.move(src, dst)

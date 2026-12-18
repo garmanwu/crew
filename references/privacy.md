@@ -11,6 +11,7 @@
   - agy：在隐藏终端里启动一次 `agy`，用 `--settings` 临时注入状态栏命令（指向本 skill 的 `advise.py`），读取它交给状态栏的额度数据，不发送对话；
   - 两个探测都在 crew 自己的空目录 `~/.cache/crew/probe` 里运行，首次会自动确认"信任此文件夹"。
   - `CREW_NO_QUOTA=1` 关闭以上全部读取。
+- **来自别处的组文件会被拒绝**：读 `.crew.json` 时检查成员名称、agent、模型、effort、会话名、会话 ID、`mcp_approve`、组名和组 ID，有一项不是 crew 写出的格式就停下并指出是哪一项。交接卡和对话备份只从本项目的 `.crew/` 和通讯录目录（`~/.config/crew/`）里取。这样克隆来的仓库自带的 `.crew.json` 不能让 crew 删到、拷到别处的文件，也不能给 agent 的启动命令加参数。仍要注意：在不信任的仓库里恢复别人留下的组，成员会在那个目录里启动，Codex 成员默认是 full access。
 - **不联网**：crew 的脚本自己不发网络请求，也没有把代码或对话发到本机之外的功能。联网的只有各 CLI 自己。
 - **review** 会读取被审对话在本机的记录（`~/.claude/projects/`、`~/.codex/sessions/`、`~/.gemini/antigravity-cli/brain/`），导出到项目内的 `.crew/review/`，不上传。
 - 写入的文件：项目内 `.crew.json`、`.crew/`（含消息记录 `messages.jsonl`，只记每条消息的第一行；main 的收件箱 `inbox/main.jsonl`，存消息全文）、`<组名>-crew.command`；项目是 git 仓库时在 `.git/info/exclude` 末尾加三行忽略规则；用户目录 `~/.config/crew/`（偏好、通讯录）和 `~/.cache/crew/`（额度缓存）。

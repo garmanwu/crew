@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.2 — 2026-12-18
+
+Hardening against a group file that crew did not write, such as a `.crew.json` that comes with a cloned repository. Found by reading ClawHub's scan of 3.0.1.
+
+- `.crew.json` is checked when read. Member names, the agent, model, effort, tmux session, conversation id, `mcp_approve`, the group's name and id must be in the form crew writes; otherwise the command stops and names the field. Before, such a name could become a folder to delete (`remove --forget`) or a file to write, and such a value an extra option on an agent's command line.
+- `rehire` hands over a card or a conversation export only when the path on record is inside the project's `.crew/` or the roster's store. A record that points anywhere else is treated as having no card; before, that file was copied into the project and the new member was told to read it.
+- The roster builds its folders from plain ids and names only.
+- The skill's metadata emoji no longer contains zero-width joiners.
+
 ## 3.0.1 — 2026-12-18
 
 - README: the workflow diagram is an image (`docs/flow.svg`, `docs/flow.en.svg`) that stays readable at page width.
