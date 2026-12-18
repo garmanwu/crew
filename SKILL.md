@@ -1,6 +1,6 @@
 ---
 name: crew
-description: Split the current iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session; members message each other, open a read-only reviewer beside a conversation it suspects of hallucinating (cross-CLI: it reads the other agent's transcript and comments in its own pane), read each CLI's remaining quota and recommend a model per task from quota, a leaderboard snapshot and personal preferences, and save and restore the whole group with its conversations. macOS + iTerm2. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, have opus check for hallucinations, which model for frontend, show quota, save or restore the crew. 在 iTerm2 分屏新开 tmux 里的 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，开只读审阅者检查对话里的幻觉（可跨 CLI 读取原对话），读取三家额度并按任务推荐模型，保存与一键恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
+description: Split the current cmux or iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session; members message each other, open a read-only reviewer beside a conversation it suspects of hallucinating (cross-CLI: it reads the other agent's transcript and comments in its own pane), read each CLI's remaining quota and recommend a model per task from quota, a leaderboard snapshot and personal preferences, and save and restore the whole group with its conversations. macOS with cmux or iTerm2. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, have opus check for hallucinations, which model for frontend, show quota, save or restore the crew. 在 cmux 或 iTerm2 分屏新开 tmux 里的 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，开只读审阅者检查对话里的幻觉（可跨 CLI 读取原对话），读取三家额度并按任务推荐模型，保存与一键恢复整组。用户运行 /crew，或说新开一个 agent、给 design 发消息、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组时使用。
 version: 2.1.0
 argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | log | inbox | remove <name> | prune | review <model> [effort] | transcript | models | advise <task> | quota | rankings | board | task | flow | watch | status | whoami | save | restore | doctor]"
 allowed-tools:
@@ -35,7 +35,7 @@ metadata:
 
 # crew
 
-> **English overview.** crew opens another agent CLI (Codex, Antigravity `agy`, Claude Code) in an iTerm2 split pane, each in its own tmux session, so you can watch and steer it live. Members message each other through tmux; `review` opens a read-only reviewer next to a conversation and hands it that conversation's transcript, whichever CLI wrote it; `quota` and `advise` read each CLI's remaining quota locally and recommend a model for a task; `save` / `restore` bring the whole group back with its conversations. Requires macOS, iTerm2, tmux, python3 ≥ 3.8 and at least one of the three CLIs. The instructions below are in Chinese; follow them as written and **always reply to the user in the user's own language**. Script output is JSON with Chinese messages; translate when relaying. English README: `README.en.md`.
+> **English overview.** crew opens another agent CLI (Codex, Antigravity `agy`, Claude Code) in a cmux or iTerm2 split pane, each in its own tmux session, so you can watch and steer it live. Members message each other through tmux; `review` opens a read-only reviewer next to a conversation and hands it that conversation's transcript, whichever CLI wrote it; `quota` and `advise` read each CLI's remaining quota locally and recommend a model for a task; `save` / `restore` bring the whole group back with its conversations. Requires macOS, cmux or iTerm2, tmux, python3 ≥ 3.8 and at least one of the three CLIs. The instructions below are in Chinese; follow them as written and **always reply to the user in the user's own language**. Script output is JSON with Chinese messages; translate when relaying. English README: `README.en.md`.
 
 所有操作都通过一个脚本完成，输出是 JSON（`ok: false` 时看 `error`）：
 
@@ -46,7 +46,7 @@ python3 $CREW <子命令> ...
 
 `CREW` 用本文件所在目录推出来（Claude Code 里可用 `${CLAUDE_SKILL_DIR}`；从 ClawHub 或其他位置安装时以实际目录为准）。
 
-在项目目录里运行（脚本会向上查找 `.crew.json`）。需要 macOS、iTerm2、tmux、python3（3.8 起，系统自带的即可），以及至少一个 agent CLI。环境有问题先跑 `python3 $CREW doctor`。
+在项目目录里运行（脚本会向上查找 `.crew.json`）。需要 macOS、cmux 或 iTerm2（按当前窗格自动选择）、tmux、python3（3.8 起，系统自带的即可），以及至少一个 agent CLI。环境有问题先跑 `python3 $CREW doctor`。
 
 这个 skill 在 Claude Code、Codex、agy 里都能用，三处是同一份文件（`~/.codex/skills/crew` 和 `~/.gemini/config/skills/crew` 是指向 `~/.claude/skills/crew` 的软链接），脚本路径统一用上面这个。
 
@@ -62,6 +62,7 @@ python3 $CREW <子命令> ...
 | `references/models.md` | 推荐模型的规则细节、改个人偏好、看或更新排行榜（`rankings`） |
 | `references/messaging.md` | 投递方式的细节、agy 通道登记、跨组发消息 |
 | `references/save-restore.md` | 保存、恢复出问题，或用户问细节、已知限制 |
+| `references/cmux.md` | 在 cmux 里使用：侧栏、通知、消息和恢复的差别，或 cmux 里出问题 |
 | `references/privacy.md` | 用户问权限、隐私、读写了哪些文件 |
 | `references/compare.md` | 用户问 crew 和 subagent、直接调用有什么区别、该用哪个 |
 
@@ -84,8 +85,8 @@ python3 $CREW <子命令> ...
    ```
 
    - `--main-model`、`--main-effort` 填你（main）当前运行的模型 ID 和 effort，恢复时 main 用它们启动。Claude Code 的 effort 会自动读取，可以不填；agy 的模型填系列名（如 `gemini-4-neon`）；不确定自己的模型或 effort 就不填，恢复时用该 CLI 的默认值。组员调用 spawn 时不用填。
-   - main 是 Codex 时必须以 full access 运行，否则沙箱会拦住 tmux 和 iTerm2 的分屏；恢复时 main 也按 full access 启动。
-   - main 是 Codex 时还需要有一个已经在 iTerm2 里运行的 tmux（最简单是在 tmux 里启动 codex）：Codex 的命令由后台守护进程执行，macOS 不允许它直接控制 iTerm2，脚本会改由 tmux 代发分屏请求。
+   - main 是 Codex 时必须以 full access 运行，否则沙箱会拦住 tmux 和分屏；恢复时 main 也按 full access 启动。
+   - main 是 Codex 且在 iTerm2 里时，还需要有一个已经在 iTerm2 里运行的 tmux（最简单是在 tmux 里启动 codex）：Codex 的命令由后台守护进程执行，macOS 不允许它直接控制 iTerm2，脚本会改由 tmux 代发分屏请求。在 cmux 里没有这个要求。
    - 名称只能用小写字母、数字、连字符。
    - 用户口头说的模型（如"astra 62"）对应到 `models` 输出里的 `model` 字段；对不上就问，不要猜一个相近的。
    - 默认分屏位置：第 1 个在 main 右侧，第 2 个在第 1 个下方，第 3 个在 main 下方，之后依次在已有 agent 右侧。要指定位置用 `--from <成员名> --split v|h`（v 左右分，h 上下分）。
@@ -93,6 +94,7 @@ python3 $CREW <子命令> ...
    - **Codex 组员和 MCP**：`-a never` 下，需要批准的 MCP 工具调用会被直接拒绝，不会询问。用户明确要某个组员不经询问使用某个 MCP 服务时，加 `--mcp-approve <服务名>`（可重复；只限 Codex 配置文件里的服务，插件自带的不行），只对这个组员生效，恢复时保留。不要自己决定加它：它让该组员不经询问就能调用这个服务的全部工具。
 4. 脚本会等 agent 就绪、自动确认"信任此文件夹"对话框、给新 agent 发一条说明（组里有谁、怎么发消息），并记录会话 ID。看返回的 `status`：
    - `ready`：成功。告诉用户名称、模型、effort。返回里有 `quota_warning`、`mcp_note` 时一并转告。
+   - `dialog`：CLI 启动时弹出了一个需要用户选择的问题，crew 不会替用户选，说明消息也没有发出。用 `read` 看是什么问题，请用户在窗格里处理，然后用 `send` 告诉它组里有谁。
    - `trust_prompt` / `timeout` / `exited`：用 `read` 看窗格里是什么，把情况告诉用户。
 
 ## send / read：通讯
@@ -108,7 +110,7 @@ python3 $CREW read --name design --lines 80
 
 ### 投递与点对点（要点）
 
-- 返回的 `via` 说明怎么送达：`codex-queue`、`agentapi`、`typed` 都是已送达；`queued` 是对方正在打字，消息已排队、空出来自动补发，不要重发；`left_in_box` 是消息留在对方输入框里没按回车，由对方决定发不发；`inbox` 是存进了 main 的收件箱。
+- 返回的 `via` 说明怎么送达：`codex-queue`、`agentapi`、`typed` 都是已送达；`queued` 是对方正在打字，消息已排队、空出来自动补发，不要重发；`left_in_box` 是消息留在对方输入框里没按回车，由对方决定发不发；`inbox` 是存进了 main 的收件箱；`cmux` 是经 cmux 送达、没碰输入框。
 - 组员之间直接对接，main 只看结论：交接、发现、修法直接发给负责的成员；需要 main 知道的结论用 `--cc main` 抄送一句（`--summary` 指定这一句）；需要用户或 main 决定的事（范围、例外、花钱、有风险的操作）仍先问 main。
 - `python3 $CREW log --text` 看谁跟谁说了什么（最近 20 条，`--with <成员>` 只看涉及某人的）。
 - 各投递方式的细节、agy 通道登记、跨组发消息（`--dir`）见 `references/messaging.md`。
@@ -145,12 +147,12 @@ python3 $CREW board --text --dir ~/Documents/other-project   # 看别的组
 
 输出是 Markdown，依次为：
 
-1. **成员表**：每个成员一行，列出成员、状态（忙 / 空闲 / 离线）、CLI · 模型、额度、现在、排期、更新于。审阅者在名字后注明「只读审阅 X」；模型被换了的，表下另起一行标出。
+1. **成员表**：每个成员一行，列出成员、状态（忙 / 空闲 / 等你处理 / 离线）、CLI · 模型、额度、现在、排期、更新于。审阅者在名字后注明「只读审阅 X」；模型被换了的，表下另起一行标出。
 2. **关键路径**：`flow` 的箭头链，见下文。设置过才显示。
 3. **最近消息**：最近 5 条组内消息（谁发给谁、第一行）。有记录才显示。
 4. **剩余额度**：本机装了的每个 CLI 的全部额度和重置时间（组里没用到的也列，方便决定下一个开谁；本机时区，读法同 `quota`），表格形式。
 
-「忙/空闲」是从窗格读出来的（是否在生成）；「现在 / 排期」来自各成员自己登记的任务，存在 `<项目>/.crew/tasks.json`。成员表的「额度」是该成员所用 CLI 最紧的一项，低于 20% 标 ⚠；不想读额度加 `--no-quota`。
+「忙/空闲」是从窗格读出来的（是否在生成），「等你处理」表示窗格里有选择框在等用户；「现在 / 排期」来自各成员自己登记的任务，存在 `<项目>/.crew/tasks.json`。成员表的「额度」是该成员所用 CLI 最紧的一项，低于 20% 标 ⚠；不想读额度加 `--no-quota`。
 
 ```bash
 python3 $CREW task --now "重写解析器" --next "补单元测试" --next "性能对比"
@@ -173,7 +175,7 @@ python3 $CREW flow                           # 只看流程（JSON）
 
 - 每步一个短语，`@负责人` 可省，也可以写「用户」或「a/b」。`board` 把未完成的步骤连成一行箭头链（`▶进行中、▶并行 → 下一步 → …`，⏸ 表示卡住），已完成的收在下面一行。组员只能读，改动由 main 做；关键路径变了（新增修正、某步卡住、要用户决定）就更新，让用户一眼看出卡在哪一步、下一个轮到谁。
 
-- **断线停住的检测**：`python3 $CREW watch` 找出「刚报过连接错误（API Error、ECONNRESET、No response 等）、停在提示符上」的成员；加 `--nudge` 会给有登记任务的成员发一句「从断点继续」。main 可以用 `/loop 20m` 或定时唤醒定期跑 `watch --nudge`，只有发现停住时才需要处理。
+- **断线停住的检测**：`python3 $CREW watch` 找出「刚报过连接错误（API Error、ECONNRESET、No response 等）、停在提示符上」的成员；加 `--nudge` 会给有登记任务的成员发一句「从断点继续」。main 可以用 `/loop 20m` 或定时唤醒定期跑 `watch --nudge`，只有发现停住时才需要处理。返回的 `waiting_for_user` 是窗格里有审批或选择框在等用户的成员，告诉用户去处理，不要替他选。
 
 ## status
 
@@ -191,7 +193,7 @@ python3 $CREW save --main-model <你自己的模型 ID> --main-effort <你自己
 
 ## doctor
 
-`python3 $CREW doctor`：检查 macOS、python3、tmux、iTerm2、各 CLI 及其模型列表、三家额度能否读到、排行榜和个人配置。CLI 升级后行为不对时先跑它，把结果给用户（或贴到 issue）。
+`python3 $CREW doctor`：检查 macOS、python3、tmux、cmux、iTerm2、各 CLI 及其模型列表、三家额度能否读到、排行榜和个人配置。CLI 升级后行为不对时先跑它，把结果给用户（或贴到 issue）。
 
 ## 权限与隐私（要点）
 

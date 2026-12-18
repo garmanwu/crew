@@ -9,7 +9,7 @@
   <rect x="20" y="20" width="880" height="30" rx="10" fill="#24283b"/>
   <rect x="20" y="40" width="880" height="10" fill="#24283b"/>
   <circle cx="40" cy="35" r="6" fill="#f7768e"/><circle cx="60" cy="35" r="6" fill="#e0af68"/><circle cx="80" cy="35" r="6" fill="#9ece6a"/>
-  <text x="460" y="40" fill="#a9b1d6" text-anchor="middle">iTerm2 · ~/project</text>
+  <text x="460" y="40" fill="#a9b1d6" text-anchor="middle">cmux / iTerm2 · ~/project</text>
   <line x1="460" y1="50" x2="460" y2="420" stroke="#414868"/>
   <line x1="460" y1="235" x2="900" y2="235" stroke="#414868"/>
 

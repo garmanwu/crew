@@ -1,4 +1,4 @@
-"""Tests for the parts of crew.py that need no tmux, iTerm2 or agent CLI.
+"""Tests for the parts of crew.py that need no tmux, terminal or agent CLI.
 
 Run from the skill directory: python3 -m unittest discover -s tests
 """
@@ -28,6 +28,10 @@ class CrewTest(unittest.TestCase):
         self.patch(crew, "caller", lambda state, group: (self.who, "g-" + self.who, None))
         self.patch(crew, "calling_agent", lambda: ("claude", None))
         self.patch(crew, "tmux", self.fake_tmux)
+        # no test may reach the real cmux or iTerm2
+        self.patch(crew.terminal, "cmux_cli", lambda: None)
+        self.patch(crew.terminal, "cmux_ready", lambda: False)
+        self.patch(crew.terminal, "iterm_running", lambda: False)
 
     def tearDown(self):
         for obj, name, old in reversed(self._undo):
@@ -79,7 +83,7 @@ class Board(CrewTest):
         self.group(("main", "claude", "opus", {}),
                    ("gpt", "codex", "gpt-6.2-astra", {}),
                    ("review-gpt", "claude", "opus", {"review": {"of": "gpt"}}))
-        self.patch(crew, "busy_state", lambda m: "空闲")
+        self.patch(crew, "busy_state", lambda m, records=None: "空闲")
         self.patch(crew, "live_model", lambda m: "gpt-6.1-terra" if m["name"] == "gpt" else None)
 
     def test_markdown_sections(self):
@@ -105,6 +109,12 @@ class Board(CrewTest):
         # sections in the order the user reads them
         self.assertLess(out.index("| 成员 |"), out.index("**关键路径**"))
         self.assertLess(out.index("**关键路径**"), out.index("**最近消息**"))
+
+
+    def test_main_asking_from_outside_tmux_is_not_offline(self):
+        self.patch(crew, "busy_state", lambda m, records=None: "离线")
+        code, r = self.run_json("board", "--no-quota")
+        self.assertEqual([m["state"] for m in r["members"]], ["在线", "离线", "离线"])
 
 
 class Argv(CrewTest):

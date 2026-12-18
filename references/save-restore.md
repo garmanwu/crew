@@ -17,8 +17,9 @@ python3 $CREW save --main-model <你自己的模型 ID> --main-effort <你自己
 用户双击 `<组名>-crew.command`，或运行 `python3 $CREW restore --dir <项目目录>`。
 
 - 该组窗口已经开着：切换过去。
-- 否则新开一个 iTerm2 窗口，main 在 `<组名>-main` 里按会话 ID 恢复，其余成员按保存的分屏顺序依次恢复，各自带上原来的模型和 effort。
+- 否则新开一个 iTerm2 窗口（cmux 里是一个 workspace），main 在 `<组名>-main` 里按会话 ID 恢复，其余成员按保存的分屏顺序依次恢复，各自带上原来的模型和 effort。
 - tmux 会话还活着（只是窗口关了）时直接接回去，不会重启 agent。
+- 恢复到哪个终端：在 cmux 里运行就是 cmux，否则是上次 `save` 时所在的终端；`restore --terminal cmux|iterm2` 可以指定。细节见 `references/cmux.md`。
 - **main 的原窗口还开着时会拒绝恢复**：同一个对话不能被两个进程同时写。所以不要在 main 自己的会话里替用户执行 restore；告诉用户先退出当前这个窗口，再双击 `.command`。
 - `restore --force` 跳过这项检查。只在用户确认那个进程已经不用（例如卡死的窗口）并明确要求时才加，否则同一个对话会被两个进程同时写坏。
 

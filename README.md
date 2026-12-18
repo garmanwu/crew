@@ -2,7 +2,7 @@
 
 [English](README.en.md) · 中文
 
-一个可以在 Claude Code、Codex、Antigravity（`agy`）里使用的 skill：在 iTerm2 里给当前会话分屏，几秒钟拉起一个新的 agent（Codex、Antigravity `agy`、Claude Code），指定模型和思考强度；agent 之间通过 tmux 互发消息；整组可以保存到项目目录，之后一键恢复窗口、模型、effort 和每个 agent 的历史对话。
+一个可以在 Claude Code、Codex、Antigravity（`agy`）里使用的 skill：在 cmux 或 iTerm2 里给当前会话分屏，几秒钟拉起一个新的 agent（Codex、Antigravity `agy`、Claude Code），指定模型和思考强度；agent 之间通过 tmux 互发消息；整组可以保存到项目目录，之后一键恢复窗口、模型、effort 和每个 agent 的历史对话。
 
 ![主会话在左，neon 和 astra 两个 agent 在右侧分屏，互相发消息；下方是保存与一键恢复](docs/crew.svg)
 
@@ -66,7 +66,7 @@ ln -s ~/.claude/skills/crew ~/.codex/skills/crew
 mkdir -p ~/.gemini/config/skills && ln -s ~/.claude/skills/crew ~/.gemini/config/skills/crew
 ```
 
-目前只支持 **macOS + iTerm2**，以及 Claude Code、Codex、agy 三个 CLI。需要 `tmux`、`python3`（3.8 起，系统自带即可），以及要用到的 agent CLI（`codex`、`agy`、`claude`，已登录）。重启对应的 CLI 后即可使用：Claude Code 里是 `/crew`，Codex 里是 `$crew`，agy 里直接用自然语言。
+目前支持 **macOS 上的 cmux 和 iTerm2**（按当前窗格自动选择），以及 Claude Code、Codex、agy 三个 CLI。需要 `tmux`、`python3`（3.8 起，系统自带即可），以及要用到的 agent CLI（`codex`、`agy`、`claude`，已登录）。重启对应的 CLI 后即可使用：Claude Code 里是 `/crew`，Codex 里是 `$crew`，agy 里直接用自然语言。
 
 ## 用法
 
@@ -110,7 +110,7 @@ mkdir -p ~/.gemini/config/skills && ln -s ~/.claude/skills/crew ~/.gemini/config
 | 发消息 | 自动带 `[from 发送者 时:分]` 前缀，晚到的旧消息一眼能认出。成员之间直接对接，`--cc main` 只给 main 抄送一句结论，`log` 和 `board` 里看得到谁跟谁说了什么。Codex 用 `codex queue`、agy 用 `agentapi` 直接送进对话，不碰输入框；Claude 等对方输入框空了、键盘停了再打字发送，不会插进用户打了一半的内容 |
 | 读进展 | 读取对方窗格当前的屏幕内容 |
 | 保存 | 重新读取每个窗格当前的会话 ID，写入 `.crew.json`，生成 `<目录名>-crew.command` |
-| 恢复 | 新开一个 iTerm2 窗口，按原来的分屏顺序恢复每个 agent 的对话；tmux 会话还活着时直接接回去，不重启 |
+| 恢复 | 新开一个 iTerm2 窗口或 cmux workspace，按原来的分屏顺序恢复每个 agent 的对话；tmux 会话还活着时直接接回去，不重启 |
 
 ### 直接用脚本
 
@@ -160,7 +160,8 @@ python3 $CREW restore --dir <项目目录>
 - **main 的原窗口还开着时拒绝恢复**，避免同一个对话被两个进程同时写入。
 - tmux 会话名带目录名前缀，不同项目里同名的 agent 不会互相干扰。
 - 只恢复分屏结构，不恢复窗格的精确尺寸。
-- **main 是 Codex 时要以 full access 运行，并且在 tmux 里启动**：沙箱会拦住 tmux 和分屏；Codex 的后台进程也不能直接控制 iTerm2，分屏请求要由 tmux 代发。
+- **main 是 Codex 时要以 full access 运行，并且在 tmux 里启动**：沙箱会拦住 tmux 和分屏；Codex 的后台进程也不能直接控制 iTerm2，分屏请求要由 tmux 代发。在 cmux 里不需要 tmux 这一条。
+- **在 cmux 里**：侧栏显示各成员的当前任务和流程进度，卡住时弹通知；用户正在打字时消息改由 cmux 送达，不碰输入框。差别见 [references/cmux.md](references/cmux.md)。
 - 移除成员用 `remove <名称>`；`prune` 列出 tmux 会话已不存在的成员，`prune --yes` 一起删。重启电脑后所有成员都显示为不在，那时先 `restore`，不要 prune。
 - 改了代码后跑测试：在 skill 目录里运行 `python3 -m unittest discover -s tests`（包括检查 SKILL.md 有没有漏写命令和参数）。
 - **额度读取只在本机进行**：Codex 读 `~/.codex/sessions`，Claude Code 读 `~/.claude.json` 里的 `/usage` 缓存（必要时在隐藏终端里跑一次 `/usage`），agy 用临时状态栏命令读额度；都不发送对话、不联网。`CREW_NO_QUOTA=1` 可全部关闭。详见 SKILL.md 的"权限与隐私"。

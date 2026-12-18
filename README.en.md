@@ -2,7 +2,7 @@
 
 English · [中文](README.md)
 
-A skill for Claude Code, Codex and Antigravity (`agy`): split the current iTerm2 pane and start another agent (Codex, `agy` or Claude Code) in a few seconds, with the model and reasoning effort you choose. Agents message each other through tmux. The whole group can be saved to the project folder and restored later with one double-click: windows, models, effort and every agent's conversation.
+A skill for Claude Code, Codex and Antigravity (`agy`): split the current cmux or iTerm2 pane and start another agent (Codex, `agy` or Claude Code) in a few seconds, with the model and reasoning effort you choose. Agents message each other through tmux. The whole group can be saved to the project folder and restored later with one double-click: windows, models, effort and every agent's conversation.
 
 ![Main session on the left, two agents (neon and astra) split on the right messaging each other; save and one-click restore below](docs/crew.svg)
 
@@ -66,7 +66,7 @@ ln -s ~/.claude/skills/crew ~/.codex/skills/crew
 mkdir -p ~/.gemini/config/skills && ln -s ~/.claude/skills/crew ~/.gemini/config/skills/crew
 ```
 
-Currently **macOS + iTerm2 only**, with the Claude Code, Codex and agy CLIs. Needs `tmux`, `python3` (3.8 or later; the system one is fine) and whichever agent CLIs you want to use, logged in. Restart the CLI afterwards: `/crew` in Claude Code, `$crew` in Codex, plain language in agy. Run `crew.py doctor` if something does not work.
+Works on **macOS in cmux or iTerm2** (picked from the pane you are in), with the Claude Code, Codex and agy CLIs. Needs `tmux`, `python3` (3.8 or later; the system one is fine) and whichever agent CLIs you want to use, logged in. Restart the CLI afterwards: `/crew` in Claude Code, `$crew` in Codex, plain language in agy. Run `crew.py doctor` if something does not work.
 
 ## Usage
 
@@ -122,7 +122,7 @@ A 50-point Elo gap is roughly a 57% win rate, which is why options inside that m
 | Send a message | Prefixed with `[from <sender> <HH:MM>]`, so a message that waited in a queue is recognisable as older. Members hand work to each other directly; `--cc main` gives main a one-line copy instead of the full text, and `log` and `board` show who told whom what. Codex gets it through `codex queue` and agy through `agentapi`, neither of which touches the input box. For Claude the text is typed, and crew waits until the box is empty and nobody is typing, so it never lands in the middle of what you are typing |
 | Read progress | Captures the other pane's current screen |
 | Save | Re-reads every pane's current session id, writes `.crew.json` and `<folder>-crew.command` |
-| Restore | Opens a new iTerm2 window and resumes every agent's conversation in the original layout; live tmux sessions are re-attached, not restarted |
+| Restore | Opens a new iTerm2 window or cmux workspace and resumes every agent's conversation in the original layout; live tmux sessions are re-attached, not restarted |
 
 ### Using the script directly
 
@@ -178,7 +178,8 @@ To have it look at later progress, ask it in its pane.
 - **Restore refuses while main's original window is open**, so one conversation is never written by two processes.
 - tmux session names are prefixed with the folder name, so same-named agents in different projects never collide.
 - Only the split structure is restored, not exact pane sizes.
-- **When main is Codex, run it with full access and inside tmux**: the sandbox blocks tmux and splitting, and Codex's background process cannot drive iTerm2 directly, so split requests go through tmux.
+- **When main is Codex, run it with full access and inside tmux**: the sandbox blocks tmux and splitting, and Codex's background process cannot drive iTerm2 directly, so split requests go through tmux. In cmux the tmux part is not needed.
+- **In cmux**: the sidebar shows each member's current task and the workflow progress, a blocked step raises a notification, and messages reach a Claude whose input box is taken without touching it. Details (in Chinese): [references/cmux.md](references/cmux.md).
 - `remove <name>` drops a member; `prune` lists members whose tmux session is gone and `prune --yes` drops them. After a reboot every member looks gone: restore first, do not prune.
 - After changing the code, run the tests from the skill folder: `python3 -m unittest discover -s tests` (they also check that SKILL.md documents every command and option).
 - License: MIT-0.

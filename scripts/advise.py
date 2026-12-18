@@ -105,10 +105,14 @@ def run_in_terminal(argv, check, timeout=PROBE_TIMEOUT, cwd=None, idle=None):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
     try:
+        # without cmux's variables: its hooks would record the probe as the agent of the
+        # pane that asked for the quota
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CMUX_")}
+        env["TERM"] = "xterm-256color"
         proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, cwd=cwd,
                                 start_new_session=True,
                                 preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
-                                env=dict(os.environ, TERM="xterm-256color"))
+                                env=env)
     except OSError:
         os.close(master)
         os.close(slave)

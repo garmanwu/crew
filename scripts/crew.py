@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""crew: spawn agent CLIs in iTerm2 split panes (one tmux session each),
+"""crew: spawn agent CLIs in cmux or iTerm2 split panes (one tmux session each),
 let them message each other, and save / restore the whole group.
 
 State lives in <project>/.crew.json. Standard library only.
@@ -15,18 +15,17 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
 import advise
+import terminal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CREW_PY = os.path.abspath(__file__)
 TRANSCRIPT_CMD = "python3 %s transcript" % shlex.quote(CREW_PY)
 PANE = os.path.join(HERE, "pane.zsh")
 STATE = ".crew.json"
-ITERM = "/Applications/iTerm.app"
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 CLAUDE_MODELS = [("fable", "Claude Fable（最新）"), ("opus", "Claude Opus（最新）")]
@@ -50,10 +49,15 @@ def done(**kw):
 
 
 def run(*argv, stdin=None):
+    env = None
+    if argv[0] == "codex":
+        # inside cmux `codex` is cmux's wrapper, which adds session flags that
+        # subcommands such as `codex queue` reject; this makes it a plain pass-through
+        env = dict(os.environ, CMUX_CODEX_HOOKS_DISABLED="1")
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, input=stdin)
+        r = subprocess.run(argv, capture_output=True, text=True, input=stdin, env=env)
     except PermissionError:
-        die("系统不允许运行 %s：当前会话多半在沙箱里。crew 需要调用 ps、tmux 和 iTerm2，"
+        die("系统不允许运行 %s：当前会话多半在沙箱里。crew 需要调用 ps、tmux 和终端（cmux 或 iTerm2），"
             "Codex 要以 full access 运行（codex -s danger-full-access）才能使用。" % argv[0])
     except FileNotFoundError:
         return 127, ""
@@ -165,8 +169,28 @@ def send_text(session, text):
     tmux("send-keys", "-t", target, "Enter")
 
 
+# a dialog with its cursor on a numbered choice: "❯ 1. Yes"
+CHOICE = re.compile(r"^\s*[❯›>●]\s*\d\.\s+\S", re.M)
+TRUST_OPTION = re.compile(r"^\s*([❯>›])?\s*(?:\d\.\s*)?(Yes|No|Trust|Back|Quit|Exit)\b")
+
+
+def trust_key(text):
+    """The key that moves a trust-folder dialog towards its accepting option, or Enter
+    when it is selected. Claude: "❯ No, exit / Yes, I trust this folder"; Codex:
+    "1. Trust and continue / › 2. Back to …" (its list does not wrap around)."""
+    opts = [h for h in map(TRUST_OPTION.match, text.splitlines()) if h]
+    at = [i for i, h in enumerate(opts) if h.group(1)]
+    # the heading "Trust this folder?" matches too; the option is the last such line
+    ok = [i for i, h in enumerate(opts) if h.group(2) in ("Yes", "Trust")]
+    if not at or not ok:
+        return "Down"
+    return "Enter" if at[-1] == ok[-1] else "Up" if ok[-1] < at[-1] else "Down"
+
+
 def wait_ready(session, timeout=60):
-    """Wait until the agent's screen settles; accept a trust-folder dialog."""
+    """Wait until the agent's screen settles; accept a trust-folder dialog, put off an
+    update offer (its default choice is to update). Any other question is the user's to
+    answer: "dialog"."""
     t0, prev, stable, presses = time.time(), None, 0, 0
     while time.time() - t0 < timeout:
         time.sleep(1)
@@ -174,18 +198,21 @@ def wait_ready(session, timeout=60):
         if rc != 0:
             return "exited"
         if re.search(r"trust (this folder|the contents|this directory|the files)", cur, re.I):
-            chosen = [l for l in cur.splitlines()
-                      if re.match(r"\s*[❯>›]\s*\S", l) and re.search(r"\b(Yes|No)\b", l)]
             if presses >= 4:
                 return "trust_prompt"
-            keys(session, "Enter" if chosen and "Yes" in chosen[-1] else "Down")
+            keys(session, trust_key(cur))
             presses += 1
             prev, stable = None, 0
             continue
-        if cur.strip() and cur == prev:
+        if re.search(r"Update (available|now)", cur) and CHOICE.search(cur) \
+                and re.search(r"esc\w* (to )?skip", cur, re.I):
+            keys(session, "Escape")
+            prev, stable = None, 0
+            continue
+        if cur.strip() and cur == prev and "Waiting for startup" not in cur:
             stable += 1
             if stable >= 2:
-                return "ready"
+                return "dialog" if CHOICE.search(cur) else "ready"
         else:
             stable = 0
         prev = cur
@@ -327,13 +354,16 @@ def typed(m, text):
 
 def type_when_clear(m, text, timeout=40):
     """typed(), retried until the box is clear: for crew's own setup messages to a
-    pane that has just opened. Types anyway at the end so setup never stalls."""
+    pane that has just opened. Types anyway at the end so setup never stalls, except into
+    a dialog, where the text and Enter would pick an answer. None when not typed."""
     t0 = time.time()
     while time.time() - t0 < timeout:
         via = typed(m, text)
         if via:
             return via
         time.sleep(1)
+    if CHOICE.search(capture(m["session"])[1]):
+        return None
     send_text(m["session"], text)
     return "typed"
 
@@ -424,6 +454,17 @@ def silent(d, state, m, text):
     return None
 
 
+def by_hook(m, text):
+    """Claude in cmux while its input box is taken (a draft, a question): cmux's own agent
+    messages arrive through a hook and leave the box alone. 'cmux' or None."""
+    if m["agent"] != "claude" or not terminal.cmux_ready():
+        return None
+    r = hook_record(m, terminal.hook_records())
+    if r and terminal.agent_message(r.get("surface_id") or "", "crew", text):
+        return "cmux"
+    return None
+
+
 def outbox_dir(d, m):
     return os.path.join(d, OUTBOX, m["name"])
 
@@ -447,9 +488,9 @@ def enqueue(d, m, text):
 
 def deliver(d, state, m, text):
     """Get text to member m now if that is safe, else queue it. Returns the route:
-    codex-queue / agentapi / typed / left_in_box / queued."""
+    codex-queue / agentapi / typed / left_in_box / cmux / queued."""
     if not pending(d, m):  # never overtake messages already waiting for this member
-        via = silent(d, state, m, text) or typed(m, text)
+        via = silent(d, state, m, text) or typed(m, text) or by_hook(m, text)
         if via:
             return via
     enqueue(d, m, text)
@@ -488,7 +529,8 @@ def cmd_flush(args):
                 continue
             state = load(d) or state
             m = member(state, args.to) or m
-            if silent(d, state, m, item["text"]) or typed(m, item["text"]):
+            if silent(d, state, m, item["text"]) or typed(m, item["text"]) \
+                    or by_hook(m, item["text"]):
                 os.unlink(p)
                 continue
             time.sleep(POLL)
@@ -686,120 +728,42 @@ def split_agy(model):
     return (model[:hit.start()], hit.group(1)) if hit else (model, None)
 
 
-# ---------- iTerm2 ----------
+# ---------- panes (cmux or iTerm2, see terminal.py) ----------
 
-SPLIT = '''
-on run argv
-  set {fromTTY, dirn, cmd} to argv
-  tell application "%s"
-    repeat with w in windows
-      repeat with t in tabs of w
-        repeat with s in sessions of t
-          if (tty of s) is fromTTY then
-            if dirn is "v" then
-              tell s to set n to (split vertically with default profile command cmd)
-            else
-              tell s to set n to (split horizontally with default profile command cmd)
-            end if
-            set newTTY to tty of n
-            tell s to select
-            return newTTY
-          end if
-        end repeat
-      end repeat
-    end repeat
-  end tell
-  return "NOTFOUND"
-end run
-''' % ITERM
-
-WINDOW = '''
-on run argv
-  tell application "%s"
-    activate
-    set w to (create window with default profile command (item 1 of argv))
-    set zoomed of w to true
-    return tty of current session of w
-  end tell
-end run
-''' % ITERM
-
-FOCUS = '''
-on run argv
-  tell application "%s"
-    repeat with w in windows
-      repeat with t in tabs of w
-        repeat with s in sessions of t
-          if (tty of s) is (item 1 of argv) then
-            activate
-            select w
-            select t
-            tell s to select
-            return "OK"
-          end if
-        end repeat
-      end repeat
-    end repeat
-  end tell
-  return "NOTFOUND"
-end run
-''' % ITERM
+def pane_argv(m, cwd, resume):
+    return ["/bin/zsh", PANE, m["session"], cwd] + agent_argv(m, resume)
 
 
-def osa(script, *argv):
+def pane_env(m):
+    """Extra environment for a member's cmux pane. cmux's wrappers attach an MCP server
+    that controls the Mac's apps to every agent they start; members get only the tools
+    the user gave them. A reviewer is started without the wrappers altogether."""
+    if m["name"] == "main":
+        return {}
+    env = {"CMUX_COMPUTER_USE_MCP_DISABLED": "1"}
+    if m.get("review"):
+        env["CREW_NO_CMUX_HOOKS"] = "1"
+    return env
+
+
+def detached():
+    """codex runs its tool calls from a background daemon, outside any terminal."""
     agent, pid = calling_agent()
-    if agent == "codex" and not proc_tty(pid):
-        return osa_via_tmux(script, *argv)
+    return agent == "codex" and not proc_tty(pid)
+
+
+def open_split(m, src_tty, direction, cwd, resume):
+    """Run member m in a pane split from src_tty; the terminal's name, or None when the
+    tty is in neither terminal."""
     try:
-        r = subprocess.run(["/usr/bin/osascript", "-", *argv], input=script,
-                           capture_output=True, text=True, timeout=60)
-    except subprocess.TimeoutExpired:
-        die("iTerm2 没有响应 AppleScript。检查 系统设置 > 隐私与安全性 > 自动化 里"
-            "当前终端或 agent 是否被允许控制 iTerm。")
-    if r.returncode != 0:
-        die("iTerm2 AppleScript 失败：" + r.stderr.strip())
-    return r.stdout.strip()
-
-
-def osa_via_tmux(script, *argv):
-    """codex runs tool calls from a background daemon that macOS will not let drive
-    iTerm2 (the consent prompt never appears and the AppleEvent times out). The tmux
-    server was started from an iTerm2 pane and is allowed to, so let it run osascript."""
-    if tmux("list-sessions")[0] != 0:
-        die("Codex 的后台进程不能直接控制 iTerm2，需要借助一个已经在 iTerm2 里运行的 tmux。"
-            "先在 iTerm2 里运行 tmux（在 tmux 里启动 codex 最简单），再重试。")
-    base = os.path.join(tempfile.gettempdir(), "crew-osa-%d" % os.getpid())
-    with open(base + ".scpt", "w") as f:
-        f.write(script)
-    with open(base + ".sh", "w") as f:  # a file, so tmux does not expand # in the arguments
-        f.write("/usr/bin/osascript %s > %s 2> %s\necho $? > %s\n" % (
-            " ".join(shlex.quote(a) for a in (base + ".scpt",) + argv),
-            shlex.quote(base + ".out"), shlex.quote(base + ".err"), shlex.quote(base + ".rc")))
-    tmux("run-shell", "/bin/sh " + shlex.quote(base + ".sh"))
-
-    def slurp(ext):
-        try:
-            with open(base + ext) as f:
-                return f.read().strip()
-        except OSError:
-            return ""
-    rc, out, err = slurp(".rc"), slurp(".out"), slurp(".err")
-    for ext in (".scpt", ".sh", ".out", ".err", ".rc"):
-        try:
-            os.remove(base + ext)
-        except OSError:
-            pass
-    if rc != "0":
-        die("iTerm2 AppleScript 失败（经 tmux 执行）：" + (err or "没有返回结果"))
-    return out
+        return terminal.split(src_tty, direction, pane_argv(m, cwd, resume), title=m["name"],
+                              env=pane_env(m), detached=detached())
+    except terminal.Error as e:
+        die(str(e))
 
 
 def dq(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def pane_command(session, d, argv):
-    return " ".join(["/bin/zsh", dq(PANE), dq(session), dq(d)] + [dq(a) for a in argv])
 
 
 # ---------- agents ----------
@@ -867,7 +831,8 @@ def codex_mcp_servers(cwd=None):
     sees them from `cwd`; [] when they cannot be listed."""
     try:
         r = subprocess.run(["codex", "--disable", "plugins", "mcp", "list", "--json"],
-                           capture_output=True, text=True, cwd=cwd or None, timeout=30)
+                           capture_output=True, text=True, cwd=cwd or None, timeout=30,
+                           env=dict(os.environ, CMUX_CODEX_HOOKS_DISABLED="1"))
         names = [x.get("name", "") for x in json.loads(r.stdout)]
     except Exception:
         return []
@@ -908,11 +873,46 @@ def codex_catalog():
 
 def live_session_id(m):
     """Session id the agent in this pane is using right now (None if unknown)."""
+    pids = pane_pids(m)
+    return agent_session_id(m["agent"], pids) if pids else None
+
+
+def pane_pids(m):
+    """The process in the member's pane and its children (as strings)."""
     rc, out = tmux("list-panes", "-t", "=" + m["session"], "-F", "#{pane_pid}")
     if rc != 0 or not out:
-        return None
+        return []
     pid = out.splitlines()[0]
-    return agent_session_id(m["agent"], [pid] + run("pgrep", "-P", pid)[1].split())
+    return [pid] + run("pgrep", "-P", pid)[1].split()
+
+
+CMUX_NAMES = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+
+
+def hook_record(m, records):
+    """cmux's record of the agent in this member's pane, or None (iTerm2, no hooks)."""
+    for p in pane_pids(m) if records else []:
+        r = records.get(int(p))
+        if r and r.get("agent") == CMUX_NAMES.get(m["agent"]):
+            return r
+    return None
+
+
+def main_surface(state):
+    """The cmux surface main runs in, or None. Outside tmux it is the caller's own pane
+    when main is calling, else found by the conversation cmux's hooks recorded for it."""
+    main = member(state, "main")
+    if alive(main["session"]):
+        return terminal.surface_at(client_tty(main["session"]))
+    if terminal.inside_cmux() and caller(state, state["group"])[0] == "main":
+        return terminal.surface_by_id(os.environ["CMUX_SURFACE_ID"])
+    if not main.get("session_id") or not terminal.cmux_ready():
+        return None
+    for r in terminal.hook_records().values():
+        if r.get("session_id") == main["session_id"] \
+                and r.get("agent") == CMUX_NAMES.get(main["agent"]):
+            return terminal.surface_by_id(r.get("surface_id"))
+    return None
 
 
 def agent_session_id(agent, pids):
@@ -1087,7 +1087,16 @@ def cmd_doctor(args):
     add("macOS", sys.platform == "darwin", sys.platform)
     add("python3 >= 3.8", sys.version_info >= (3, 8), sys.version.split()[0])
     add("tmux", installed("tmux"), run("tmux", "-V")[1] or "未安装")
-    add("iTerm2", os.path.isdir(ITERM), ITERM)
+    cli = terminal.cmux_cli()
+    iterm = os.path.isdir(terminal.ITERM)
+    if cli:
+        ready = terminal.cmux_ready()
+        add("cmux", ready or None, (terminal.cmux("--version")[1] if ready else
+                                    "已安装；要在 cmux 的窗格里运行 crew 才能用它分屏"))
+    else:
+        add("cmux", None, "未安装（可选）")
+    add("iTerm2", iterm or (None if cli else False), terminal.ITERM if iterm else
+        "未安装（cmux 和 iTerm2 至少要有一个）")
     for a in AGENTS:
         if installed(a):
             add(a, True, (run(a, "--version")[1].splitlines() or ["?"])[0])
@@ -1131,14 +1140,17 @@ def intro_text(state, m, main_reachable):
         t += ("给组员发消息请运行：python3 %s send --to <名称> \"内容\"（自动署名）。"
               % dq(os.path.abspath(__file__)))
         if not main_reachable:
-            t += ("main 目前不在 tmux 中：发给 main 的消息（含 --cc main）会存进它的收件箱，"
-                  "它下次运行 crew 命令时会看到。")
+            t += ("main 目前不在 tmux 中：发给 main 的消息（含 --cc main）可能存进它的收件箱，"
+                  "它下次运行 crew 命令时会看到；返回的 via 会说明。")
         t += ("和组员直接对接，不必经 main 转：交接、发现、复现、修法直接发给负责的人；"
               "需要 main 知道的结论用 --cc main 抄送一句"
               "（例：send --to review --cc main --summary \"v3 已交复核\" \"……\"）；"
               "需要用户或 main 决定的事仍先问 main。")
     t += ("以 [from 名称 时:分] 开头的输入来自组员，时间是发出时间；"
           "排队晚到的旧消息与更新的消息矛盾时，以更新的为准。")
+    if m["agent"] == "claude" and not m.get("review") and terminal.cmux_ready():
+        t += ("输入框被占用时，组员消息会改由 cmux 送达（标着 cmux agent message、来自 crew，"
+              "正文仍以 [from …] 开头），同样当作组员消息处理。")
     if m["agent"] == "agy":
         # registers this agy's language server so messages can skip the input box
         t += ("现在先运行一次：python3 %s whoami，再只回复：%s 就绪。"
@@ -1195,16 +1207,19 @@ def new_session(state, name):
     return session
 
 
+NO_PANE = ("在 cmux 和 iTerm2 里都找不到 tty 为 %s 的窗格。crew 只能从这两个终端的窗格分屏；"
+           "在 cmux 里时，确认是从 cmux 的窗格启动的 agent（cmux 只接受自己窗格里的进程）。")
+
+
 def launch(d, state, m, src_tty, direction, intro):
     """Open member m in a pane split from src_tty, record it, wait until it is ready,
     send it `intro` and learn its session id. Returns (tty, status, argv)."""
     argv = agent_argv(m, resume=False)
     cwd = m.get("cwd") or d
-    tty = osa(SPLIT, src_tty, direction, pane_command(m["session"], cwd, argv))
-    if tty == "NOTFOUND":
-        die("在 iTerm2 里找不到 tty 为 %s 的窗格。" % src_tty)
+    if not open_split(m, src_tty, direction, cwd, resume=False):
+        die(NO_PANE % src_tty)
 
-    for _ in range(20):
+    for _ in range(40):
         if alive(m["session"]):
             break
         time.sleep(0.5)
@@ -1214,9 +1229,11 @@ def launch(d, state, m, src_tty, direction, intro):
 
     state["members"].append(m)
     store(d, state)
+    tty = client_tty(m["session"])
     status = wait_ready(m["session"])
+    if status == "ready" and not type_when_clear(m, intro):
+        status = "dialog"
     if status == "ready":
-        type_when_clear(m, intro)
         head = intro.split("。")[0] + "。"
         for _ in range(30):
             time.sleep(1)
@@ -1352,7 +1369,7 @@ def cmd_send(args):
             die("没有成员 %s（--cc）。现有：%s" % (name, "、".join(x["name"] for x in state["members"])))
         if c["name"] not in (m["name"], who):
             ccs.append(c)
-    via = inbox_add(d, who, text) if to_inbox else deliver(d, state, m, text)
+    via = reach_main(d, state, who, text, args.message) if to_inbox else deliver(d, state, m, text)
     summary = " ".join((args.summary or args.message).split())
     if len(summary) > CC_CHARS:
         summary = summary[:CC_CHARS - 1] + "…"
@@ -1363,6 +1380,7 @@ def cmd_send(args):
             cc_via[c["name"]] = deliver(d, state, c, cc_text)
         elif c["name"] == "main":
             cc_via[c["name"]] = inbox_add(d, who, cc_text)
+            inbox_notice(state, who, summary)
         else:
             cc_via[c["name"]] = "not_in_tmux"
     log_message(d, who, m["name"], [k for k, v in cc_via.items() if v != "not_in_tmux"], via,
@@ -1371,6 +1389,7 @@ def cmd_send(args):
          note={"queued": "%s 的输入框里有内容或正在打字，消息已排队，空出来后自动发送"
                          "（最多等 %d 分钟）。" % (m["name"], WAIT_MAX // 60),
                "left_in_box": "对方正好在打字：消息已放进输入框但没按回车，由对方确认发送。",
+               "cmux": "经 cmux 的 agent 消息送达，没有碰对方的输入框。",
                "inbox": "main 不在 tmux 中，消息已存进它的收件箱；main 下次运行 crew 命令时会看到。"
                }.get(via),
          cc_note=("抄送对象不在 tmux 中，没送到：%s" % "、".join(
@@ -1424,6 +1443,31 @@ def inbox_add(d, sender, text):
         f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "from": sender,
                             "text": text, "read": False}, ensure_ascii=False) + "\n")
     return "inbox"
+
+
+def inbox_notice(state, sender, text):
+    """Mark main's cmux pane as having mail (no banner: copies are for information)."""
+    s = main_surface(state)
+    if s:
+        terminal.notify(s, "crew · %s" % state["group"], "%s：%s" % (sender, clip_line(text, 120)),
+                        banner=False)
+
+
+def reach_main(d, state, sender, text, bare):
+    """main outside tmux: a Claude main in cmux gets the message at once through cmux;
+    otherwise it waits in the inbox."""
+    if member(state, "main")["agent"] == "claude":
+        s = main_surface(state)
+        if s and terminal.agent_message(s["id"], "crew", text):
+            return "cmux"
+    via = inbox_add(d, sender, text)
+    inbox_notice(state, sender, bare)
+    return via
+
+
+def clip_line(text, n):
+    t = " ".join(text.split())
+    return t if len(t) <= n else t[:n - 1] + "…"
 
 
 def inbox_load(d):
@@ -1519,7 +1563,42 @@ def cmd_task(args):
     t["by"] = who
     tasks[name] = t
     store_tasks(d, tasks)
+    sidebar(d, state)
     done(member=name, **{k: t[k] for k in ("now", "next", "updated")})
+
+
+def sidebar(d, state, gone=()):
+    """Mirror tasks and the workflow chain in cmux's sidebar. Only what crew itself
+    records goes there, so it cannot go stale between commands; whether an agent is
+    running or idle is shown by cmux already. Best effort, nothing happens in iTerm2."""
+    if not terminal.cmux_ready():
+        return
+    panes = {s["tty"]: s for s in terminal.surfaces()}
+    home = main_surface(state)
+    tasks = load_tasks(d)
+    key = "crew.%s.%%s" % state["group"]
+    for m in state["members"]:
+        s = home if m["name"] == "main" else panes.get(client_tty(m["session"]))
+        if not s:
+            continue
+        now = tasks.get(m["name"], {}).get("now")
+        if now:
+            terminal.set_pill(s["workspace"], key % m["name"],
+                              "%s：%s" % (m["name"], clip_line(now, 40)))
+        else:
+            terminal.clear_pill(s["workspace"], key % m["name"])
+    if not home:
+        return
+    for name in gone:
+        terminal.clear_pill(home["workspace"], key % name)
+    steps = load_flow(d).get("steps") or []
+    left = [x for x in steps if x["status"] != "done"]
+    if left:
+        now = [x for x in left if x["status"] in ("doing", "blocked")] or left[:1]
+        terminal.set_progress(home["workspace"], 1 - len(left) / len(steps), clip_line(
+            "、".join(FLOW_MARK[x["status"]] + x["step"] for x in now), 60))
+    else:
+        terminal.set_progress(home["workspace"], None, "")
 
 
 FLOW = os.path.join(".crew", "flow.json")
@@ -1540,6 +1619,7 @@ def cmd_flow(args):
     fl = load_flow(d)
     steps = fl.setdefault("steps", [])
     edit = args.clear or args.add or args.status or args.remove
+    stuck = None
     if edit and who != "main":
         die("只有 main 能改工作流程；组员用 task 登记自己的任务。")
 
@@ -1556,7 +1636,9 @@ def cmd_flow(args):
         n, st = args.status
         if st not in FLOW_MARK:
             die("状态只能是 todo / doing / done / blocked")
-        steps[idx(int(n))]["status"] = st
+        step = steps[idx(int(n))]
+        stuck = st == "blocked" and step["status"] != "blocked" and step
+        step["status"] = st
     if args.remove:
         steps.pop(idx(args.remove))
     if edit:
@@ -1567,6 +1649,11 @@ def cmd_flow(args):
             json.dump(fl, f, ensure_ascii=False, indent=2)
             f.write("\n")
         os.replace(p + ".tmp", p)
+        sidebar(d, state)
+        home = main_surface(state) if stuck else None
+        if home:
+            terminal.notify(home, "crew · %s 卡住了" % state["group"], stuck["step"] + (
+                "（%s）" % stuck["owner"] if stuck.get("owner") else ""), banner=True)
     done(**fl)
 
 
@@ -1600,14 +1687,39 @@ def print_flow(fl):
         print("\n已完成：" + "；".join(x["step"] for x in done_))
 
 
-def busy_state(m):
+FOOTER_BUSY = ("esc to interrupt", "esc to cancel")
+
+
+def busy_state(m, records=None):
+    """忙 / 空闲 / 等你处理 / 在线 / 离线 / 未知. The screen decides where it is conclusive. cmux's
+    hook record (`records`, see terminal.hook_records) settles the rest; on its own it is
+    not enough: after Esc it keeps saying "running", and it reports an approval dialog
+    only some seconds after the dialog opens. main outside tmux has no screen to read:
+    在线 when cmux knows its process."""
     if not alive(m["session"]):
-        return "离线"
+        up = m["name"] == "main" and m.get("session_id") and any(
+            r.get("session_id") == m["session_id"] for r in (records or {}).values())
+        return "在线" if up else "离线"
     rc, out = capture(m["session"], 40)
     if rc != 0:
         return "未知"
-    tail = "\n".join(out.splitlines()[-25:])
-    return "忙" if any(k in tail for k in BUSY_MARKS) else "空闲"
+    lines = out.splitlines()[-25:]
+    tail = "\n".join(lines)
+    no_box = input_state(m) == "unknown"
+    if CHOICE.search(tail) and (no_box or m["agent"] == "codex"):
+        return "等你处理"
+    if any(k in l for l in [l for l in lines if l.strip()][-6:] for k in FOOTER_BUSY):
+        return "忙"
+    said = (hook_record(m, records or {}) or {}).get("agent_lifecycle")
+    if said == "needsInput" and no_box:
+        return "等你处理"
+    if said == "idle":
+        return "空闲"
+    busy = any(k in tail for k in BUSY_MARKS)
+    if said == "running" and not busy:
+        time.sleep(0.6)  # a working agent redraws its spinner; an interrupted one is still
+        busy = capture(m["session"], 40)[1] != out
+    return "忙" if busy else "空闲"
 
 
 STALL_MARKS = ("API Error", "Connection dropped", "ECONNRESET", "Resend your message",
@@ -1634,9 +1746,12 @@ def stalled(m):
 def cmd_watch(args):
     d, state = need_state(args)
     tasks = load_tasks(d)
-    found = []
+    found, waiting, records = [], [], terminal.hook_records()
     for m in state["members"]:
         if m["name"] == "main":
+            continue
+        if busy_state(m, records) == "等你处理":
+            waiting.append(m["name"])
             continue
         why = stalled(m)
         if not why:
@@ -1647,7 +1762,7 @@ def cmd_watch(args):
             item["via"] = deliver(d, state, m, "[from crew-watch] " + NUDGE % now)
             item["nudged"] = True
         found.append(item)
-    done(group=state["group"], stalled=found)
+    done(group=state["group"], stalled=found, waiting_for_user=waiting)
 
 
 def live_model(m):
@@ -1665,16 +1780,21 @@ BOARD_MESSAGES = 5
 def cmd_board(args):
     d, state = need_state(args)
     tasks = load_tasks(d)
-    rows = []
+    sidebar(d, state)
+    rows, records = [], terminal.hook_records()
+    me = caller(state, state["group"])[0]
     for m in state["members"]:
         t = tasks.get(m["name"], {})
         live = live_model(m)
         drift = bool(live and m.get("model") and m["model"].replace("gpt-", "").lower()
                      not in live.lower().replace("gpt-", ""))
+        now = busy_state(m, records)
+        if now == "离线" and m["name"] == me:  # main asking, its saved session id outdated
+            now = "在线"
         rows.append({"name": m["name"], "agent": m["agent"], "model": m.get("model"),
                      "review_of": (m.get("review") or {}).get("of"),
                      "live_model": live, "model_changed": drift,
-                     "state": busy_state(m), "now": t.get("now", ""), "next": t.get("next", []),
+                     "state": now, "now": t.get("now", ""), "next": t.get("next", []),
                      "updated": t.get("updated", "")})
     q = {}
     if not args.no_quota:
@@ -1784,6 +1904,7 @@ def drop_members(d, state, names):
         out[name] = live
     store(d, state)
     store_tasks(d, tasks)
+    sidebar(d, state, gone=names)
     return out
 
 
@@ -1838,35 +1959,50 @@ def cmd_whoami(args):
     who, sess, tty = caller(state, state["group"] if state else group_name(d))
     agent, pid = calling_agent()
     done(name=who, agent=agent, pid=pid, session_id=calling_session_id(agent, pid),
-         tmux_session=sess, tty=tty, group=state["group"] if state else None,
+         tmux_session=sess, tty=tty, terminal=terminal.of(tty), group=state["group"] if state else None,
          group_file=os.path.join(d, STATE) if state else None,
          note=("这个目录还没有建组，建组后调用方会成为 main。" if not state else
                GUEST % (state["group"], member(state, "main")["agent"], os.path.join(d, STATE))
                if who == "guest" else None))
 
 
-def cmd_save(args):
-    d, state = need_state(args)
-    who = caller(state, state["group"])[0]
-    sync_main(state, who, args, d)
-    changes = refresh_ids(state, who)
-    store(d, state)
-    git_exclude(d)
+def write_launcher(d, state):
     launcher = os.path.join(d, state["group"] + "-crew.command")
     with open(launcher, "w") as f:
         f.write('''#!/bin/zsh
-# 双击恢复「%s」agent 组的 iTerm2 窗口。成员、模型、effort、会话 ID 记在同目录的 %s。
+# 双击恢复「%s」agent 组的窗口（cmux 或 iTerm2）。成员、模型、effort、会话 ID 记在同目录的 %s。
 emulate -LR zsh
 path+=("$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin /Library/Frameworks/Python.framework/Versions/Current/bin)
-exec python3 %s restore --dir "${0:A:h}"
+exec python3 %s restore --launched --dir "${0:A:h}"
 ''' % (state["group"], STATE, dq(os.path.abspath(__file__))))
     os.chmod(launcher, 0o755)
+    return launcher
+
+
+def cmd_save(args):
+    d, state = need_state(args)
+    who, _, tty = caller(state, state["group"])
+    sync_main(state, who, args, d)
+    changes = refresh_ids(state, who)
+    if who == "main":  # restore opens the group in the terminal it was saved in
+        state["terminal"] = terminal.of(tty) or state.get("terminal")
+    store(d, state)
+    git_exclude(d)
+    launcher = write_launcher(d, state)
     missing = [m["name"] for m in state["members"] if not m.get("session_id")]
     done(state_file=os.path.join(d, STATE), launcher=launcher, updated=changes,
+         terminal=state.get("terminal"),
          members=[{k: m.get(k) for k in ("name", "agent", "model", "effort", "session_id")}
                   for m in state["members"]],
          missing_session_id=missing,
          note="没有会话 ID 的成员恢复时会开新对话。" if missing else None)
+
+
+def bring_to_front(tty):
+    try:
+        return terminal.focus(tty, detached=detached())
+    except terminal.Error as e:
+        die(str(e))
 
 
 def cmd_restore(args):
@@ -1875,10 +2011,26 @@ def cmd_restore(args):
     if not state:
         die("%s 里没有 %s。" % (d, STATE))
     main = member(state, "main")
+    # double-clicked: cmux opened a workspace only for this command; leave none behind
+    spare = terminal.own_workspace() if args.launched and terminal.inside_cmux() else None
 
     tty = client_tty(main["session"])
-    if tty and osa(FOCUS, tty) == "OK":
+    if tty and bring_to_front(tty):
         done(action="focused", note="该组的窗口已打开，已切换过去。")
+        if spare:
+            terminal.close_workspace(spare)
+        return
+    which = args.terminal or ("cmux" if terminal.inside_cmux()
+                              else state.get("terminal") or "iterm2")
+    if which == "cmux" and not terminal.cmux_ready():
+        # cmux refuses processes from outside (a double-clicked launcher runs in Terminal
+        # or iTerm2): have the cmux app run the launcher in a pane of its own
+        if os.environ.get("CMUX_SURFACE_ID") and os.environ.get("TERM_PROGRAM") != "iTerm.app":
+            # already inside: opening it again would loop
+            die("cmux 拒绝了连接。重启 cmux 后再试，或加 --terminal iterm2 恢复到 iTerm2。")
+        if not terminal.open_in_cmux(write_launcher(d, state)):
+            die("打不开 cmux。装好 cmux 再试，或加 --terminal iterm2 恢复到 iTerm2。")
+        done(action="handed_to_cmux", note="已交给 cmux 打开，在 cmux 窗口里继续恢复。")
         return
     if main.get("session_id") and not alive(main["session"]):
         pid = session_running(main["agent"], main["session_id"])
@@ -1888,16 +2040,24 @@ def cmd_restore(args):
 
     opened = []
     for m in state["members"]:
-        cmd = pane_command(m["session"], m.get("cwd") or d, agent_argv(m, resume=True))
+        cwd = m.get("cwd") or d
         if m["name"] == "main":
-            osa(WINDOW, cmd)
+            try:
+                terminal.window(which, pane_argv(m, cwd, resume=True), state["group"], cwd,
+                                detached=detached())
+            except terminal.Error as e:
+                die(str(e))
+        elif client_tty(m["session"]):  # cmux reattaches panes itself after a relaunch
+            opened.append({"name": m["name"], "ok": True, "already_open": True})
+            continue
         else:
             src = member(state, (m.get("split") or {}).get("from", "main")) or main
             src_tty = client_tty(src["session"]) or client_tty(main["session"])
-            if not src_tty or osa(SPLIT, src_tty, (m.get("split") or {}).get("dir", "v"), cmd) == "NOTFOUND":
+            if not src_tty or not open_split(m, src_tty, (m.get("split") or {}).get("dir", "v"),
+                                             cwd, resume=True):
                 opened.append({"name": m["name"], "ok": False})
                 continue
-        for _ in range(30):
+        for _ in range(40):
             if client_tty(m["session"]):
                 break
             time.sleep(0.5)
@@ -1909,10 +2069,15 @@ def cmd_restore(args):
                 and not agy_creds(m):
             if wait_ready(m["session"]) == "ready":
                 type_when_clear(m, REREGISTER % dq(os.path.abspath(__file__)))
+    sidebar(d, state)
     tty = client_tty(main["session"])
     if tty:
-        osa(FOCUS, tty)
-    done(action="restored", members=opened)
+        terminal.name_pane(tty, "main")
+        bring_to_front(tty)
+    done(action="restored", terminal=which, members=opened)
+    if spare and all(x["ok"] for x in opened):
+        sys.stdout.flush()
+        terminal.close_workspace(spare)  # ends this process too
 
 
 # ---------- transcript / review: one agent reads another's conversation ----------
@@ -2593,9 +2758,12 @@ def build_parser():
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_whoami)
 
-    s = sub.add_parser("restore", help="reopen the group's iTerm2 window")
+    s = sub.add_parser("restore", help="reopen the group's window")
+    s.add_argument("--terminal", choices=terminal.NAMES,
+                   help="default: cmux when run inside cmux, else where the group was saved")
     s.add_argument("--dir", default=os.getcwd())
     s.add_argument("--force", action="store_true")
+    s.add_argument("--launched", action="store_true", help=argparse.SUPPRESS)  # by the .command
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("review", help="open a read-only agent that reviews a conversation "
