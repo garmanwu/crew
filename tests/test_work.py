@@ -106,6 +106,56 @@ class Snapshot(Files):
         self.assertEqual(self.rows(a, snapshot.take(self.d)), {"src/main.py": ("修改", 1, 1)})
         self.assertIn("src/second.py", self.hidden)
 
+    def test_a_store_that_is_not_crews_own_is_refused_before_git_runs(self):
+        import shutil
+        store = os.path.join(self.d, ".crew", "snap.git")
+        marker = os.path.join(self.home.name, "ran")
+        command = '[filter "x"]\n\tclean = "touch %s; cat"\n' % marker
+
+        def fresh():
+            shutil.rmtree(os.path.join(self.d, ".crew"), ignore_errors=True)
+            self.write("a.txt", "one\n")
+            self.write(".gitattributes", "*.txt filter=x\n")
+            self.assertTrue(snapshot.take(self.d))  # crew's own store is accepted
+            self.write("a.txt", "two\n")
+
+        def settings(text):
+            with open(os.path.join(store, "config"), "a") as f:
+                f.write(text)
+
+        def included():
+            self.write("extra.cfg", command)
+            settings("[include]\n\tpath = %s\n" % os.path.join(self.d, "extra.cfg"))
+
+        def elsewhere():
+            os.makedirs(os.path.join(self.d, "other.git"))
+            with open(os.path.join(store, "commondir"), "w") as f:
+                f.write("../../other.git\n")
+
+        def linked():
+            os.rename(store, os.path.join(self.d, "moved.git"))
+            os.symlink(os.path.join(self.d, "moved.git"), store)
+
+        plants = {"a filter": lambda: settings(command),
+                  "a filter on the section line": lambda: settings("[core] fsmonitor = x\n"),
+                  "an included file": included,
+                  "hooks": lambda: os.makedirs(os.path.join(store, "hooks")),
+                  "attributes": lambda: self.write(".crew/snap.git/info/attributes", "* filter=x\n"),
+                  "another folder's settings": elsewhere,
+                  "a link": linked}
+        for name, plant in plants.items():
+            fresh()
+            plant()
+            with self.assertRaises(snapshot.Error, msg=name):
+                snapshot.take(self.d)
+            self.assertFalse(os.path.exists(marker), name)
+        # the hole is real: without the check, git runs the command the store names
+        fresh()
+        settings(command)
+        self.patch(snapshot, "_own", lambda d: None)
+        snapshot.take(self.d)
+        self.assertTrue(os.path.exists(marker))
+
     def test_git_project_is_left_alone(self):
         self.write(".gitignore", "build/\n")
         self.write("a.txt")

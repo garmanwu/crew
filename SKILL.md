@@ -1,7 +1,7 @@
 ---
 name: crew
 description: Split the current cmux or iTerm2 pane and start another coding agent (Codex, Antigravity agy or Claude Code, any model and effort) in its own tmux session. Members message each other; wait for one to finish and see what it changed; open a read-only reviewer that checks a conversation for hallucinations, across CLIs; read each CLI's remaining quota and recommend a model per task; save and restore the whole group with its conversations; keep a roster of all members, retire one with a handover card, rehire it later. macOS. Use for /crew ($crew in Codex) or requests like open a codex agent, message design, review this conversation, which model for frontend, show quota, save or restore the crew. 在 cmux 或 iTerm2 分屏新开 agent（codex / agy / claude，可指定模型和 effort），组员互发消息，等成员做完并看它改了什么，开只读审阅者查幻觉，读取额度并推荐模型，保存与恢复整组，查看通讯录，让成员带交接卡退役、以后再接手。用户运行 /crew，或说新开一个 agent、给 design 发消息、等它做完告诉我、看看它改了什么、让 astra 审一下这段对话、怀疑有幻觉、做前端用哪个模型、看看额度、保存或恢复 agent 组、看通讯录、让 design 退役或回来时使用。
-version: 3.0.2
+version: 3.0.3
 argument-hint: "[spawn [name] [agent] [model] [effort] | send <name> <text> | read <name> | wait [name] | changes <name> | log | inbox | remove <name> | roster | role [text] | card [name] | retire <name> | rehire <name> | review <model> [effort] | transcript | models | advise <task> | quota | board | task | flow | watch | status | whoami | save | restore | doctor]"
 allowed-tools:
   - Bash(python3 ~/.claude/skills/crew/scripts/crew.py *)
@@ -90,6 +90,7 @@ python3 $CREW <子命令> ...
    - main 是 Codex 且在 iTerm2 里时，还需要有一个已经在 iTerm2 里运行的 tmux（最简单是在 tmux 里启动 codex）：Codex 的命令由后台守护进程执行，macOS 不允许它直接控制 iTerm2，脚本会改由 tmux 代发分屏请求。在 cmux 里没有这个要求。
    - 名称只能用小写字母、数字、连字符。
    - 知道这个成员负责什么时加 `--role "<一句话>"`，它显示在通讯录里；之后可用 `role` 修改。
+   - 成员共用一个工作目录。给会改代码的成员分工时，在交办的话和 `--role` 里写明各自负责的目录或文件，不要让两个成员同时改同一个文件。
    - 用户只说系列名（`astra`、`neon`、`opus`）时原样传给 `--model`，脚本取该 CLI 列出的最新版，返回的 `model` 是实际用的那个，转告用户。说了版本（如"astra 62"）就对应到 `models` 输出里的 `model` 字段；对不上就问，不要猜一个相近的。
    - 默认分屏位置：第 1 个在 main 右侧，第 2 个在第 1 个下方，第 3 个在 main 下方，之后依次在已有 agent 右侧。要指定位置用 `--from <成员名> --split v|h`（v 左右分，h 上下分）。
    - codex 默认以 full access 启动（`-s danger-full-access -a never`）：执行命令不受沙箱限制，也不请求审批，范围是整台机器；这样它才能连上 tmux 主动给组员发消息。用户明确要求保留沙箱时加 `--sandbox`，此时 codex 不能主动发消息，只能被读取，但 MCP 工具调用会在它的窗格里请用户批准。

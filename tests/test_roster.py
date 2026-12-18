@@ -619,3 +619,45 @@ class Foreign(RosterTest):
             text = crew.handover(self.d, "ada", {"agent": "codex", "model": "m", "card": mine, "archive": kept})
             self.assertIn("先读它留下的交接卡", text)
             self.assertTrue(os.path.exists(os.path.join(self.d, ".crew", "archive", "ada.md")))
+
+    def test_symbolic_links_among_crews_files_are_refused(self):
+        import contextlib
+        import io
+        import tempfile
+        box = os.path.join(self.d, ".crew")
+        os.makedirs(os.path.join(box, "cards"))
+        with open(os.path.join(box, "cards", "ada.md"), "w") as f:
+            f.write("x")
+        self.assertTrue(crew.read_state(self.d))  # folders and files of its own are fine
+        with tempfile.TemporaryDirectory() as other:
+            for link, target in ((os.path.join(box, "cards", "bob.md"), os.path.join(other, "t")),
+                                 (os.path.join(box, "outbox"), other),
+                                 (os.path.join(box, "snap.git"), other),
+                                 (os.path.join(self.d, "g-crew.command"), os.path.join(other, "rc"))):
+                os.symlink(target, link)
+                with self.assertRaises(crew.BadState, msg=link):
+                    crew.read_state(self.d)
+                os.remove(link)
+            state_file, away = os.path.join(self.d, ".crew.json"), os.path.join(other, "s.json")
+            shutil.move(state_file, away)
+            os.symlink(away, state_file)
+            with self.assertRaises(crew.BadState):
+                crew.read_state(self.d)
+            os.remove(state_file)
+            shutil.move(away, state_file)
+            # .crew itself: nothing is read through it, and nothing written
+            shutil.rmtree(box)
+            os.symlink(other, box)
+            with self.assertRaises(crew.BadState):
+                crew.read_state(self.d)
+            with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                crew.store(self.d, {"group": "g", "members": []})
+            code, out = self.run_cmd("task", "--now", "x")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertEqual(os.listdir(other), [])
+
+    def test_the_intro_says_a_members_message_is_not_the_users_consent(self):
+        state = crew.read_state(self.d)
+        for m in state["members"]:
+            self.assertIn("不算用户本人的同意", crew.intro_text(state, m, True))
+

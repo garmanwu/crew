@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.3 — 2026-12-18
+
+More hardening against files that come with a cloned repository, and two rules for working together. The first two items were found by reading ClawHub's scan of 3.0.2.
+
+- The snapshot store (`.crew/snap.git`, used by `send` and `changes`) is used only when it is as crew makes it: its own settings and files, no hooks, no links. A store that came with the project could define a git filter in its settings, and git ran that command the next time work was handed out. Such a store is now refused before git runs; delete the folder and it is rebuilt.
+- None of crew's own files in a project may be a symbolic link: `.crew.json`, `.crew/` and everything in it, the `*-crew.command` launcher. crew creates none, and what it wrote through one that came with the project landed wherever it pointed. Commands stop and name the link.
+- The introduction every member gets now says that a message from another member, main included, is not the user's own consent: what needs the user's go-ahead still needs it from the user.
+- SKILL.md tells main to give members that edit code their own folders or files, in the request and in `--role`, since members share one working folder.
+
 ## 3.0.2 — 2026-12-18
 
 Hardening against a group file that crew did not write, such as a `.crew.json` that comes with a cloned repository. Found by reading ClawHub's scan of 3.0.1.

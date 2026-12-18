@@ -43,8 +43,46 @@ def _env():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
+# every setting git init and take() write there, and every file they leave at its top
+OWN = {"core": {"repositoryformatversion", "filemode", "bare", "ignorecase", "precomposeunicode",
+                "symlinks", "autocrlf", "safecrlf", "quotepath"}, "gc": {"auto"}}
+OWN_FILES = {"config", "config.lock", "HEAD", "index", "index.lock", "objects", "refs", "packed-refs",
+             "description"}
+
+
+def _own(d):
+    """Error when the private repository is not as crew makes it. One that came with the
+    project (a cloned repository) can name a command in its settings or hooks, or point
+    git at another folder that does, and git would run it."""
+    repo = os.path.join(d, REPO)
+    bad = Error("快照仓库 %s 不是 crew 建的样子（设置被改过，或多了别的文件）。"
+                "确认来源后删掉这个文件夹，下次交办时会重建。" % repo)
+    if not os.path.lexists(repo):
+        return  # not created yet
+    if os.path.islink(repo) or not os.path.isdir(repo):
+        raise bad
+    names = os.listdir(repo)
+    if set(names) - OWN_FILES or any(os.path.islink(os.path.join(repo, x)) for x in names):
+        raise bad
+    try:
+        with open(os.path.join(repo, "config"), encoding="utf-8") as f:
+            lines = [x.strip() for x in f.read().splitlines()]
+    except OSError:
+        return  # git init has not written it yet
+    section = None
+    for line in lines:
+        if not line or line[0] in "#;":
+            continue
+        head = re.fullmatch(r"\[(\w+)\]", line)
+        if head:
+            section = head.group(1).lower()
+        if section not in OWN or not head and line.split("=", 1)[0].strip().lower() not in OWN[section]:
+            raise bad
+
+
 def _git(d, *argv, stdin=None):
     """Run git on the private repository with the project as its work tree."""
+    _own(d)
     try:
         r = subprocess.run(["git", "--git-dir", os.path.join(d, REPO), "--work-tree", d, *argv],
                            cwd=d, input=stdin, capture_output=True, env=_env(), timeout=TIMEOUT)
