@@ -39,7 +39,13 @@ def die(msg):
     sys.exit(1)
 
 
+_GROUP_DIR = None  # set once a command has found its group; done() then reports main's unread mail
+
+
 def done(**kw):
+    n = inbox_unread(_GROUP_DIR) if _GROUP_DIR else 0
+    if n:
+        kw["main_inbox_unread"] = n
     print(json.dumps({"ok": True, **kw}, ensure_ascii=False, indent=2))
 
 
@@ -91,6 +97,30 @@ def store(d, state):
 def group_name(d):
     g = re.sub(r"[^a-z0-9]+", "-", os.path.basename(d).lower()).strip("-")
     return g or "crew"
+
+
+CREW_FILES = [".crew.json", ".crew/", "*-crew.command"]
+
+
+def git_exclude(d):
+    """Keep crew's own files out of `git status` in a project that is a git repo, through
+    .git/info/exclude (local to this clone, never committed). Returns the patterns added."""
+    rc, gd = run("git", "-C", d, "rev-parse", "--git-common-dir")
+    if rc != 0 or not gd:
+        return []
+    p = os.path.join(gd if os.path.isabs(gd) else os.path.join(d, gd), "info", "exclude")
+    try:
+        with open(p) as f:
+            have = f.read()
+    except FileNotFoundError:
+        have = ""
+    add = [x for x in CREW_FILES if x not in have.splitlines()]
+    if add:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a") as f:
+            f.write(("" if not have or have.endswith("\n") else "\n")
+                    + "# crew (local only)\n" + "\n".join(add) + "\n")
+    return add
 
 
 def member(state, name):
@@ -790,9 +820,12 @@ def agent_argv(m, resume):
         if readonly:
             # plan mode cannot edit; without ExitPlanMode it cannot leave plan mode on
             # its own. "=" keeps these variadic flags from swallowing later arguments.
+            # An empty strict MCP config: a tool the user allowlisted would otherwise run
+            # without asking, plan mode or not.
             argv += ["--permission-mode", "plan",
                      "--disallowedTools=ExitPlanMode,Edit,Write,NotebookEdit",
-                     "--allowedTools=Bash(%s *)" % TRANSCRIPT_CMD]
+                     "--allowedTools=Bash(%s *)" % TRANSCRIPT_CMD,
+                     "--strict-mcp-config", '--mcp-config={"mcpServers":{}}']
         return argv
     if a == "codex":
         argv = ["codex"] + (["resume", sid] if resume and sid else [])
@@ -801,9 +834,18 @@ def agent_argv(m, resume):
         if effort:
             argv += ["-c", "model_reasoning_effort=" + effort]
         if readonly:
-            argv += ["-s", "read-only", "-a", "never"]
+            # the read-only sandbox covers shell commands and files, not MCP tools, which
+            # run as their own processes; an auto-approved one would still act. Plugins
+            # and apps bring MCP servers of their own.
+            argv += ["-s", "read-only", "-a", "never", "--disable", "plugins", "--disable", "apps"]
+            for s in codex_mcp_servers(m.get("cwd")):
+                argv += ["-c", "mcp_servers.%s.enabled=false" % s]
         elif not m.get("sandbox"):
             argv += ["-s", "danger-full-access", "-a", "never"]
+        # -a never rejects every MCP call that needs approval; these servers the user
+        # chose to let this member use without asking
+        for s in m.get("mcp_approve") or []:
+            argv += ["-c", 'mcp_servers.%s.default_tools_approval_mode="approve"' % s]
         # tool calls run in a shared daemon; this is how crew.py learns who is calling
         argv += ["-c", 'shell_environment_policy.set.CREW_MEMBER="%s"' % m["name"]]
         return argv
@@ -818,6 +860,19 @@ def agent_argv(m, resume):
             argv += ["--mode", "plan"]
         return argv
     die("未知 agent：" + a)
+
+
+def codex_mcp_servers(cwd=None):
+    """Names of the MCP servers in Codex's config files (plugin ones excluded), as Codex
+    sees them from `cwd`; [] when they cannot be listed."""
+    try:
+        r = subprocess.run(["codex", "--disable", "plugins", "mcp", "list", "--json"],
+                           capture_output=True, text=True, cwd=cwd or None, timeout=30)
+        names = [x.get("name", "") for x in json.loads(r.stdout)]
+    except Exception:
+        return []
+    # bare TOML keys only: anything else would break the -c key path
+    return [n for n in names if re.fullmatch(r"[A-Za-z0-9_-]+", n)]
 
 
 def agy_catalog():
@@ -1076,7 +1131,8 @@ def intro_text(state, m, main_reachable):
         t += ("给组员发消息请运行：python3 %s send --to <名称> \"内容\"（自动署名）。"
               % dq(os.path.abspath(__file__)))
         if not main_reachable:
-            t += "main 目前不在 tmux 中，收不到消息，它会主动读取你的窗格。"
+            t += ("main 目前不在 tmux 中：发给 main 的消息（含 --cc main）会存进它的收件箱，"
+                  "它下次运行 crew 命令时会看到。")
         t += ("和组员直接对接，不必经 main 转：交接、发现、复现、修法直接发给负责的人；"
               "需要 main 知道的结论用 --cc main 抄送一句"
               "（例：send --to review --cc main --summary \"v3 已交复核\" \"……\"）；"
@@ -1120,6 +1176,9 @@ def open_group(args, allow_guest=False):
             "session": who_sess or group + "-main", "split": None}]}
     elif not (allow_guest and who == "guest"):
         sync_main(state, who, args, d)
+    global _GROUP_DIR
+    _GROUP_DIR = d
+    git_exclude(d)
     return d, state, who, who_sess, who_tty
 
 
@@ -1216,21 +1275,38 @@ def cmd_spawn(args):
     m = {"name": name, "agent": args.agent, "model": model, "effort": effort,
          "session_id": str(uuid.uuid4()) if args.agent == "claude" else None,
          "session": session, "split": {"from": src, "dir": direction}}
+    mcp_note = None
     if args.agent == "codex":
         m["sandbox"] = args.sandbox
+        if args.mcp_approve:
+            known = codex_mcp_servers(d)
+            bad = [s for s in args.mcp_approve if s not in known]
+            if bad:
+                die("Codex 配置里没有这些 MCP 服务器：%s。可用：%s（插件自带的不支持）"
+                    % ("、".join(bad), "、".join(known) or "无"))
+            m["mcp_approve"] = list(dict.fromkeys(args.mcp_approve))
+        if not args.sandbox:
+            mcp_note = ("这个 Codex 组员以 -a never 运行：需要批准的 MCP 工具调用会被直接拒绝，不会询问%s。"
+                        "要它用某个 MCP 服务，可在 spawn 时加 --mcp-approve <服务名>（只对它放行），"
+                        "或用 --sandbox 启动、在窗格里逐次批准。"
+                        % ("（已放行：%s）" % "、".join(m["mcp_approve"]) if m.get("mcp_approve") else ""))
+    elif args.mcp_approve:
+        die("--mcp-approve 只用于 codex 组员。")
     intro = intro_text(state, m, alive(member(state, "main")["session"]))
     tty, status, argv = launch(d, state, m, src_tty, direction, intro)
     done(name=name, session=session, tty=tty, status=status, command=" ".join(argv),
          session_id=m["session_id"], state_file=os.path.join(d, STATE),
-         quota_warning=quota_warning(args.agent, model),
+         quota_warning=quota_warning(args.agent, model), mcp_note=mcp_note,
          note=None if status == "ready" else "agent 未就绪：用 read 查看窗格内容并处理。")
 
 
 def need_state(args):
+    global _GROUP_DIR
     d = find_dir(args.dir)
     state = load(d)
     if not state:
         die("%s 及其上级目录里没有 %s。先 spawn 一个 agent。" % (os.path.abspath(args.dir), STATE))
+    _GROUP_DIR = d
     return d, state
 
 
@@ -1257,9 +1333,10 @@ def cmd_send(args):
         die("没有成员 %s。现有：%s" % (args.to, "、".join(x["name"] for x in state["members"])))
     if m["name"] == who:
         die("不能给自己发消息。")
-    if not alive(m["session"]):
-        die("%s 不在 tmux 中（会话 %s 不存在），收不到消息。" % (m["name"], m["session"])
-            + ("main 要在恢复（restore）之后才进 tmux。" if m["name"] == "main" else ""))
+    # main usually runs outside tmux (until a restore): its mail waits in an inbox
+    to_inbox = m["name"] == "main" and not alive(m["session"])
+    if not to_inbox and not alive(m["session"]):
+        die("%s 不在 tmux 中（会话 %s 不存在），收不到消息。" % (m["name"], m["session"]))
     me, tid = member(state, who), os.environ.get("CODEX_THREAD_ID")
     agent = calling_agent()[0]
     if me and me["agent"] == "codex" and agent == "codex" and tid \
@@ -1275,23 +1352,27 @@ def cmd_send(args):
             die("没有成员 %s（--cc）。现有：%s" % (name, "、".join(x["name"] for x in state["members"])))
         if c["name"] not in (m["name"], who):
             ccs.append(c)
-    via = deliver(d, state, m, text)
+    via = inbox_add(d, who, text) if to_inbox else deliver(d, state, m, text)
     summary = " ".join((args.summary or args.message).split())
     if len(summary) > CC_CHARS:
         summary = summary[:CC_CHARS - 1] + "…"
     cc_via = {}
     for c in ccs:
-        if not alive(c["session"]):
+        cc_text = "[cc from %s %s → %s] %s" % (who, stamp, m["name"], summary)
+        if alive(c["session"]):
+            cc_via[c["name"]] = deliver(d, state, c, cc_text)
+        elif c["name"] == "main":
+            cc_via[c["name"]] = inbox_add(d, who, cc_text)
+        else:
             cc_via[c["name"]] = "not_in_tmux"
-            continue
-        cc_via[c["name"]] = deliver(d, state, c, "[cc from %s %s → %s] %s"
-                                    % (who, stamp, m["name"], summary))
     log_message(d, who, m["name"], [k for k, v in cc_via.items() if v != "not_in_tmux"], via,
                 args.summary or args.message)
     done(sent_to=m["name"], sender=who, via=via, cc=cc_via or None,
          note={"queued": "%s 的输入框里有内容或正在打字，消息已排队，空出来后自动发送"
                          "（最多等 %d 分钟）。" % (m["name"], WAIT_MAX // 60),
-               "left_in_box": "对方正好在打字：消息已放进输入框但没按回车，由对方确认发送。"}.get(via),
+               "left_in_box": "对方正好在打字：消息已放进输入框但没按回车，由对方确认发送。",
+               "inbox": "main 不在 tmux 中，消息已存进它的收件箱；main 下次运行 crew 命令时会看到。"
+               }.get(via),
          cc_note=("抄送对象不在 tmux 中，没送到：%s" % "、".join(
              k for k, v in cc_via.items() if v == "not_in_tmux"))
          if "not_in_tmux" in cc_via.values() else None)
@@ -1331,6 +1412,52 @@ def load_messages(d, n, name=None):
     if name:
         rows = [r for r in rows if name in (r.get("from"), r.get("to")) or name in (r.get("cc") or [])]
     return rows[-n:] if n > 0 else rows
+
+
+INBOX = os.path.join(".crew", "inbox", "main.jsonl")
+
+
+def inbox_add(d, sender, text):
+    p = os.path.join(d, INBOX)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a") as f:
+        f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "from": sender,
+                            "text": text, "read": False}, ensure_ascii=False) + "\n")
+    return "inbox"
+
+
+def inbox_load(d):
+    try:
+        with open(os.path.join(d, INBOX)) as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+def inbox_unread(d):
+    return sum(1 for r in inbox_load(d) if not r.get("read"))
+
+
+def cmd_inbox(args):
+    d, state = need_state(args)
+    who = caller(state, state["group"])[0]
+    if who != "main":
+        die("收件箱是 main 的；组员的消息直接送进各自的窗格。")
+    rows = inbox_load(d)
+    show = rows if args.all else [r for r in rows if not r.get("read")]
+    if show and not args.keep:
+        for r in rows:
+            r["read"] = True
+        p = os.path.join(d, INBOX)
+        with open(p + ".tmp", "w") as f:
+            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows[-LOG_KEEP:])
+        os.replace(p + ".tmp", p)
+    if args.text:
+        print("main 收件箱：%s" % ("%d 条%s" % (len(show), "" if args.all else "未读") if show else "没有未读消息"))
+        for r in show:
+            print("\n%s  %s\n%s" % (r.get("at", "")[5:16].replace("T", " "), r.get("from"), r.get("text")))
+        return
+    done(messages=show, marked_read=bool(show and not args.keep))
 
 
 def message_line(r):
@@ -1452,7 +1579,7 @@ def print_flow(fl):
         return x["step"] + (("（%s）" % x["owner"]) if x.get("owner") else "")
     done_ = [x for x in steps if x.get("status") == "done"]
     rest = [x for x in steps if x.get("status") != "done"]
-    print("\n关键路径%s" % (("（更新于 %s）" % fl["updated"]) if fl.get("updated") else ""))
+    print("\n**关键路径**%s\n" % (("（更新于 %s）" % fl["updated"]) if fl.get("updated") else ""))
     if rest:
         chain, k = [], 0
         while k < len(rest):
@@ -1466,11 +1593,11 @@ def print_flow(fl):
             else:
                 chain.append(name(rest[k]))
                 k += 1
-        print("  " + " → ".join(chain))
+        print(" → ".join(chain))
     else:
-        print("  全部完成")
+        print("全部完成")
     if done_:
-        print("  已完成：" + "；".join(x["step"] for x in done_))
+        print("\n已完成：" + "；".join(x["step"] for x in done_))
 
 
 def busy_state(m):
@@ -1552,8 +1679,9 @@ def cmd_board(args):
     q = {}
     if not args.no_quota:
         try:
-            q = advise.quota(sorted({r["agent"] for r in rows if installed(r["agent"])}),
-                             installed=installed)
+            # every installed CLI, not only the members': the board is where the user
+            # decides whom to start next
+            q = advise.quota([a for a in AGENTS if installed(a)], installed=installed)
         except Exception:
             q = {}
     for r in rows:
@@ -1565,31 +1693,46 @@ def cmd_board(args):
         done(group=state["group"], dir=d, members=rows, flow=load_flow(d).get("steps"),
              recent_messages=recent or None, quota=q or None)
         return
-    print("%s（%s）" % (state["group"], d))
+    # Markdown: members table, then the workflow chain, recent messages, quota table.
+    # Agents relay it as is, so it renders as tables in their chat.
+    def cell(s):
+        return " ".join(str(s or "").split()).replace("|", "\\|") or "—"
+
+    def pct(v):
+        return "%.0f%%%s" % (v, " ⚠" if v < 20 else "")
+
+    print("**%s**（%s）\n" % (state["group"], d))
+    print("| 成员 | 状态 | CLI · 模型 | 额度 | 现在 | 排期 | 更新于 |")
+    print("|---|---|---|---:|---|---|---|")
+    swapped = []
     for r in rows:
-        qs = ""
-        if r["quota"]:
-            qs = " · 额度 %.0f%%%s" % (r["quota"]["remaining"],
-                                       " ⚠" if r["quota"]["remaining"] < 20 else "")
-        role = " · 只读审阅 %s" % r["review_of"] if r["review_of"] else ""
-        print("\n● %s  [%s · %s %s%s%s]  %s" % (r["name"], r["state"], r["agent"], r["model"] or "",
-                                                role, qs, ("更新于 " + r["updated"]) if r["updated"] else "未登记任务"))
+        who = r["name"] + (("（只读审阅 %s）" % r["review_of"]) if r["review_of"] else "")
+        nxt = "；".join("%d. %s" % (i, n) for i, n in enumerate(r["next"], 1))
+        print("| %s |" % " | ".join(cell(x) for x in (
+            who, r["state"], "%s · %s" % (r["agent"], r["model"] or "—"),
+            pct(r["quota"]["remaining"]) if r["quota"] else "", r["now"], nxt,
+            r["updated"] or "未登记")))
         if r["model_changed"]:
-            print("  ⚠ 模型被换了：配置 %s，窗格里是 %s" % (r["model"], r["live_model"]))
-        print("  现在：%s" % (r["now"] or "—"))
-        for i, n in enumerate(r["next"], 1):
-            print("  排期 %d：%s" % (i, n))
+            swapped.append("⚠ %s 的模型被换了：配置 %s，窗格里是 %s"
+                           % (r["name"], r["model"], r["live_model"]))
+    for s in swapped:
+        print("\n" + s)
+    unread = inbox_unread(d)
+    if unread:
+        print("\n✉ main 收件箱有 %d 条未读：main 运行 inbox --text 查看" % unread)
     print_flow(load_flow(d))
     if recent:
-        print("\n最近消息（全部用 log 查看）")
+        print("\n**最近消息**（全部用 log 查看）\n")
         for r in recent:
-            print(message_line(r))
+            print("- " + message_line(r).strip())
     if q:
-        print("\n剩余额度（本机读取）")
+        print("\n**剩余额度**（本机读取）\n")
+        print("| 额度 | 剩余 | 重置 |")
+        print("|---|---:|---|")
         for a in sorted(q):
             for p in q[a].get("pools", []):
-                print("  %3.0f%%  %s%s" % (p["remaining"], p["label"],
-                                          ("（%s 重置）" % local_time(p["resets"])) if p.get("resets") else ""))
+                print("| %s | %s | %s |" % (cell(p["label"]), pct(p["remaining"]),
+                                           local_time(p["resets"]) if p.get("resets") else "—"))
 
 
 def local_time(iso):
@@ -1626,6 +1769,56 @@ def refresh_ids(state, who):
     return changes
 
 
+def drop_members(d, state, names):
+    """Close each member's tmux session if it is still open and forget it: .crew.json,
+    its task line, its queued messages. Returns {name: closed_a_live_session}."""
+    tasks, out = load_tasks(d), {}
+    for name in names:
+        m = member(state, name)
+        live = alive(m["session"])
+        if live:
+            tmux("kill-session", "-t", "=" + m["session"])
+        state["members"].remove(m)
+        tasks.pop(name, None)
+        shutil.rmtree(outbox_dir(d, m), ignore_errors=True)
+        out[name] = live
+    store(d, state)
+    store_tasks(d, tasks)
+    return out
+
+
+def need_main(state, what):
+    if caller(state, state["group"])[0] != "main":
+        die("只有 main 能%s。" % what)
+
+
+def cmd_remove(args):
+    d, state = need_state(args)
+    need_main(state, "移除成员")
+    m = member(state, args.name)
+    if not m:
+        die("没有成员 %s。现有：%s" % (args.name, "、".join(x["name"] for x in state["members"])))
+    if m["name"] == "main":
+        die("不能移除 main。不要这个组了就删掉 %s 和 .crew/。" % STATE)
+    closed = drop_members(d, state, [m["name"]])
+    done(removed=m["name"], closed_session=closed[m["name"]],
+         left=[x["name"] for x in state["members"]])
+
+
+def cmd_prune(args):
+    d, state = need_state(args)
+    need_main(state, "清理成员")
+    gone = [x["name"] for x in state["members"] if x["name"] != "main" and not alive(x["session"])]
+    if not gone or not args.yes:
+        done(offline=gone, removed=[],
+             note=("没有不在 tmux 里的成员。" if not gone else
+                   "这些成员的 tmux 会话已不存在。确认不要了，加 --yes 删除。重启电脑后所有成员都会"
+                   "显示为不在，那时应先 restore 恢复，而不是 prune。"))
+        return
+    drop_members(d, state, gone)
+    done(offline=gone, removed=gone, left=[x["name"] for x in state["members"]])
+
+
 def cmd_status(args):
     d, state = need_state(args)
     rows = []
@@ -1658,6 +1851,7 @@ def cmd_save(args):
     sync_main(state, who, args, d)
     changes = refresh_ids(state, who)
     store(d, state)
+    git_exclude(d)
     launcher = os.path.join(d, state["group"] + "-crew.command")
     with open(launcher, "w") as f:
         f.write('''#!/bin/zsh
@@ -1745,9 +1939,9 @@ CODEX_INJECTED = re.compile(r"\s*(<(environment_context|user_instructions|turn_a
                             r"permissions instructions|skills_instructions|user_shell_command)>"
                             r"|# AGENTS\.md instructions)")
 READONLY = {
-    "claude": "plan 模式：不能改文件（Edit / Write 已禁用），其他命令要你在它的窗格里批准",
-    "codex": "read-only 沙箱：写文件和联网的命令会被拦下",
-    "agy": "plan 模式：会改动东西的命令要你先批准",
+    "claude": "plan 模式：不能改文件（Edit / Write 已禁用），其他命令要你在它的窗格里批准；不加载任何 MCP 服务器",
+    "codex": "read-only 沙箱：写文件和联网的命令会被拦下；MCP 服务器、插件和 apps 都已关闭",
+    "agy": "plan 模式：会改动东西的命令要你先批准；agy 没有按会话关闭 MCP 的办法，MCP 工具仍在",
 }
 
 
@@ -2261,7 +2455,7 @@ def cmd_review(args):
          note=None if status == "ready" else "审阅者未就绪：用 read 查看窗格内容并处理。")
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser(prog="crew")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -2299,6 +2493,9 @@ def main():
     s.add_argument("--effort", default="high")
     s.add_argument("--sandbox", action="store_true",
                    help="codex only: keep the default sandbox (then it cannot reach tmux)")
+    s.add_argument("--mcp-approve", action="append", default=[], metavar="SERVER",
+                   help="codex only: let this member call SERVER's MCP tools without approval; "
+                        "repeat for several")
     s.add_argument("--from", dest="split_from", help="member whose pane to split")
     s.add_argument("--split", choices=["v", "h"])
     s.add_argument("--main-model", help="model id of the calling main agent")
@@ -2339,6 +2536,23 @@ def main():
     s = sub.add_parser("status")
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("inbox", help="main: messages members sent while main was not in tmux")
+    s.add_argument("--all", action="store_true", help="read ones too, not only unread")
+    s.add_argument("--keep", action="store_true", help="do not mark them read")
+    s.add_argument("--text", action="store_true", help="readable text instead of JSON")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_inbox)
+
+    s = sub.add_parser("remove", help="main: close a member's session and drop it from the group")
+    s.add_argument("name")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_remove)
+
+    s = sub.add_parser("prune", help="main: list members whose tmux session is gone; --yes drops them")
+    s.add_argument("--yes", action="store_true", help="drop them (default: only list)")
+    s.add_argument("--dir", default=os.getcwd())
+    s.set_defaults(fn=cmd_prune)
 
     s = sub.add_parser("task", help="record what you (or, for main, another member) are doing now and next")
     s.add_argument("--for", dest="for_", metavar="NAME", help="main only: set another member's tasks")
@@ -2412,8 +2626,11 @@ def main():
                    help="tool output kept per call (default %d)" % TOOL_CHARS)
     s.add_argument("--dir", default=os.getcwd())
     s.set_defaults(fn=cmd_transcript)
+    return p
 
-    args = p.parse_args()
+
+def main():
+    args = build_parser().parse_args()
     if args.fn not in (cmd_flush, cmd_transcript):  # transcript must not write anything
         register_agy(args)
     args.fn(args)

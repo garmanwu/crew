@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Read-only reviewers no longer get MCP tools. A read-only sandbox or plan mode covers shell commands and files, not MCP tools, so a tool the user had set to run without approval (for example creating a cloud GPU pod) was open to a reviewer. Codex reviewers start with `--disable plugins --disable apps` and every MCP server from Codex's config turned off; Claude reviewers with `--strict-mcp-config` and an empty MCP config. agy has no per-session switch, so its reviewers keep their MCP tools behind plan mode; `review` says so in `readonly`.
+- Codex members and MCP: under `-a never` an MCP call that needs approval is refused, never asked. `spawn` now says so in `mcp_note`, and `spawn --mcp-approve <server>` (repeatable, Codex config servers only) lets that one member use that server without approval; it is kept on restore.
+- Main's inbox: a message (or `--cc main` copy) to main while main is not in tmux is stored in `.crew/inbox/main.jsonl` instead of failing (`via: "inbox"`). Every command's JSON carries `main_inbox_unread` while there are unread messages, `board --text` shows a line, and `inbox [--text] [--all] [--keep]` reads them.
+- `remove <name>` (main only) closes a member's tmux session if open and drops it, its task line and its queued messages. `prune` lists members whose tmux session is gone; `prune --yes` drops them.
+- In a git repository, `spawn`, `review` and `save` add `.crew.json`, `.crew/` and `*-crew.command` to `.git/info/exclude` (local, never committed), so crew's files stay out of `git status`.
+- SKILL.md is split: everyday instructions stay (about 17 KB, down from 29 KB); review, model choice and rankings, delivery details, save and restore, privacy, and the crew-vs-subagent comparison moved verbatim to `references/*.md`, which SKILL.md tells the agent to read when needed. The previously undocumented `restore --force`, `advise --top / --verbose`, `models --all / --no-quota`, `quota --agent` and `transcript --tool-chars` are now documented; `argument-hint` lists every command.
+- Tests: `python3 -m unittest discover -s tests` covers the board layout, reviewer and member launch flags, the inbox, remove and prune, and the git exclude, without tmux or any agent CLI; `tests/test_docs.py` fails when a command or option is missing from the docs or a linked reference file is missing.
+- `board --text` prints Markdown so it renders as tables when an agent relays it: a members table (member, state, CLI · model, quota, now, scheduled, updated), then the workflow chain, the recent messages as a list, and a quota table. A swapped model is flagged on its own line under the table; `|` in task text is escaped. The JSON form of `board` is unchanged.
+- `board` reads the quota of every installed CLI, not only the ones the group's members use, so a CLI nobody has started yet still shows how much is left. Reading agy's quota starts its hidden probe (a few seconds, then cached for 10 minutes); `--no-quota` skips all of it.
+
 ## 2.1.0 — 2026-12-04
 
 - Members are meant to talk to each other directly, with main seeing conclusions instead of relaying every message. The spawn intro now says so: hand-offs, findings, reproductions and fixes go straight to the member responsible; conclusions main needs go to it as a one-line copy; decisions that belong to the user or main still go to main first.

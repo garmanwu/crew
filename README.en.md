@@ -141,7 +141,9 @@ python3 $CREW send --to review --cc main --summary "v3 ready for review" "…"  
 python3 $CREW log --text        # recent messages between members: who, to whom, first line
 python3 $CREW read --name design --lines 80
 python3 $CREW status
-python3 $CREW board --text      # whole group: busy/idle/offline, current and scheduled tasks, workflow chain, remaining quota; flags a swapped Codex model
+python3 $CREW inbox --text      # messages members sent while main was not in tmux
+python3 $CREW remove design     # main drops a member; prune lists offline ones, prune --yes drops them
+python3 $CREW board --text      # the group as tables: busy/idle/offline, current and scheduled tasks; then the workflow chain, recent messages and every CLI's quota
 python3 $CREW flow --add "build@coder" --status 1 doing  # main keeps the workflow chain shown on board
 python3 $CREW task --now "…" --next "…"   # record your own tasks
 python3 $CREW watch --nudge     # find members stopped after a connection error and wake them
@@ -159,7 +161,7 @@ Output is JSON; messages inside it are in Chinese and the calling agent relays t
 |---|---|
 | Export | The conversation under review (by default the caller's own) becomes one Markdown file, `.crew/review/<reviewer>/transcript.md`; long tool output keeps its head and tail |
 | Split | A new tmux session opens beside the reviewed agent's pane, in that agent's working folder |
-| Start | The chosen model starts with effort high or above, read-only: Codex in its read-only sandbox, Claude and agy in plan mode |
+| Start | The chosen model starts with effort high or above, read-only: Codex in its read-only sandbox, Claude and agy in plan mode; Codex and Claude reviewers get no MCP tools (agy cannot turn them off per session) |
 | Review | The reviewer checks factual claims, fabrications, evidence and dropped requirements, and writes only in its own pane; it cannot message any agent |
 
 To have it look at later progress, ask it in its pane.
@@ -167,15 +169,18 @@ To have it look at later progress, ask it in its pane.
 ## Good to know
 
 - **Codex starts with full access** (`-s danger-full-access -a never`): commands are not sandboxed and not approved, across the whole machine. Codex's sandbox blocks tmux, and without tmux a Codex member cannot message others. Say "keep the sandbox" (`--sandbox`) to keep it; the member can then only be read, not send.
+- **Codex members cannot use MCP tools that need approval**: under `-a never` such calls are refused outright. To let one member use one MCP server without asking, start it with `--mcp-approve <server>`; it applies to that member only.
 - **Quota is read locally only** and nothing is sent anywhere: Codex from `~/.codex/sessions`; Claude Code from the `/usage` cache in `~/.claude.json` (refreshed when older than 10 minutes by running `claude -- /usage` once in a hidden terminal, with hooks, MCP and tools off and no prompt sent); agy by starting it once in a hidden terminal with a temporary status-line command that receives its quota data. Both probes run in crew's own empty folder `~/.cache/crew/probe` and confirm its trust prompt the first time. `CREW_NO_QUOTA=1` turns all of this off. These are the CLIs' internal formats, so an update can break a reader; it then shows as unknown and never blocks anything.
 - **Leaderboard data** is fetched only by the main agent with its own web tool; the script never goes online.
 - Files written: `.crew.json`, `.crew/` and `<folder>-crew.command` in the project; `~/.config/crew/` (preferences, rankings) and `~/.cache/crew/` (quota cache) in your home folder.
-- **Main is not in tmux the first time**, so members cannot message it; main reads their panes instead. After one restore, main runs in tmux too and messaging goes both ways.
+- **Main is not in tmux the first time**: messages to it wait in its inbox (`inbox`), and every crew command main runs reports how many are unread. After one restore, main runs in tmux too and messages arrive directly.
+- **In a git repository** crew adds `.crew.json`, `.crew/` and `*-crew.command` to `.git/info/exclude` (local to your clone), so they stay out of `git status`.
 - **Restore refuses while main's original window is open**, so one conversation is never written by two processes.
 - tmux session names are prefixed with the folder name, so same-named agents in different projects never collide.
 - Only the split structure is restored, not exact pane sizes.
 - **When main is Codex, run it with full access and inside tmux**: the sandbox blocks tmux and splitting, and Codex's background process cannot drive iTerm2 directly, so split requests go through tmux.
-- There is no "remove member" command: `tmux kill-session -t <folder>-<name>`, then delete the member from `.crew.json`.
+- `remove <name>` drops a member; `prune` lists members whose tmux session is gone and `prune --yes` drops them. After a reboot every member looks gone: restore first, do not prune.
+- After changing the code, run the tests from the skill folder: `python3 -m unittest discover -s tests` (they also check that SKILL.md documents every command and option).
 - License: MIT-0.
 
 Model lists, launch flags, session storage and quota reading were verified in November 2026 with Claude Code 2.1.331, codex-cli 0.172 and agy 1.5.16. After a CLI update, run `crew.py doctor` first.

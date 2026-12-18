@@ -128,7 +128,9 @@ python3 $CREW send --to review --cc main --summary "v3 已交复核" "……"   
 python3 $CREW log --text        # 最近的组内消息：谁发给谁、第一行
 python3 $CREW read --name design --lines 80
 python3 $CREW status
-python3 $CREW board --text      # 全组：忙/空闲/离线、现在做什么、排期、工作流程链条、剩余额度；codex 模型被换会标出
+python3 $CREW inbox --text      # main 不在 tmux 时组员发来的消息
+python3 $CREW remove design     # main 移除一个成员；prune 列出已离线的，prune --yes 一起删
+python3 $CREW board --text      # 全组表格：忙/空闲/离线、现在做什么、排期，然后是工作流程链条、最近消息、各家剩余额度
 python3 $CREW flow --add "实现@coder" --status 1 doing   # main 维护工作流程链条，显示在 board 里
 python3 $CREW task --now "…" --next "…"   # 登记自己的任务
 python3 $CREW watch --nudge     # 找出断线停住的成员并叫醒
@@ -144,7 +146,7 @@ python3 $CREW restore --dir <项目目录>
 |---|---|
 | 导出 | 把被审对话（默认是发起者自己的）转成统一的 Markdown，存到 `.crew/review/<审阅者>/transcript.md`；工具输出过长只留头尾 |
 | 分屏 | 在被审 agent 的窗格旁新开 tmux 会话，进入它的工作目录 |
-| 启动 | 用指定模型启动，effort 至少 high；只读：Codex read-only 沙箱，Claude 和 agy 用 plan 模式 |
+| 启动 | 用指定模型启动，effort 至少 high；只读：Codex read-only 沙箱，Claude 和 agy 用 plan 模式；Codex、Claude 审阅者不加载 MCP 工具（agy 无法按会话关闭） |
 | 审阅 | 审阅者核对事实断言、编造、证据和遗漏的要求，意见只写在自己的窗格；不能给任何 agent 发消息 |
 
 之后想让它看新进展，在它的窗格里说一句即可。
@@ -152,12 +154,15 @@ python3 $CREW restore --dir <项目目录>
 ## 需要知道的
 
 - **Codex 默认以 full access 启动**（`-s danger-full-access -a never`）：执行命令不受沙箱限制，也不请求审批，范围是整台机器。原因是 Codex 的沙箱会拦住 tmux，关掉才能主动给组员发消息。想保留沙箱就在新开时说"保留沙箱"（`--sandbox`），这时它只能被读取，不能主动发消息。
-- **main 第一次不在 tmux 里**，组员给它发不了消息，由 main 去读组员的窗格。恢复过一次之后 main 也在 tmux 里，才是双向通讯。
+- **Codex 组员用不了需要批准的 MCP 工具**：`-a never` 下这类调用会被直接拒绝。要某个组员不经询问使用某个 MCP 服务，新开时加 `--mcp-approve <服务名>`，只对它生效。
+- **main 第一次不在 tmux 里**，组员发给它的消息存进它的收件箱（`inbox`），main 运行任何 crew 命令时会看到未读数。恢复过一次之后 main 也在 tmux 里，消息直接送达。
+- **项目是 git 仓库时**，crew 把 `.crew.json`、`.crew/`、`*-crew.command` 写进 `.git/info/exclude`（只在本机生效），它们不会出现在 `git status` 里。
 - **main 的原窗口还开着时拒绝恢复**，避免同一个对话被两个进程同时写入。
 - tmux 会话名带目录名前缀，不同项目里同名的 agent 不会互相干扰。
 - 只恢复分屏结构，不恢复窗格的精确尺寸。
 - **main 是 Codex 时要以 full access 运行，并且在 tmux 里启动**：沙箱会拦住 tmux 和分屏；Codex 的后台进程也不能直接控制 iTerm2，分屏请求要由 tmux 代发。
-- 没有"移除成员"命令：`tmux kill-session -t <目录名>-<名称>`，再从 `.crew.json` 里删掉对应成员。
+- 移除成员用 `remove <名称>`；`prune` 列出 tmux 会话已不存在的成员，`prune --yes` 一起删。重启电脑后所有成员都显示为不在，那时先 `restore`，不要 prune。
+- 改了代码后跑测试：在 skill 目录里运行 `python3 -m unittest discover -s tests`（包括检查 SKILL.md 有没有漏写命令和参数）。
 - **额度读取只在本机进行**：Codex 读 `~/.codex/sessions`，Claude Code 读 `~/.claude.json` 里的 `/usage` 缓存（必要时在隐藏终端里跑一次 `/usage`），agy 用临时状态栏命令读额度；都不发送对话、不联网。`CREW_NO_QUOTA=1` 可全部关闭。详见 SKILL.md 的"权限与隐私"。
 - 许可：MIT-0。
 
