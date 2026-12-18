@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.1 — 2026-12-18
+
+- README: the workflow diagram is an image (`docs/flow.svg`, `docs/flow.en.svg`) that stays readable at page width.
+
 ## 3.0.0 — 2026-12-18
 
 Breaking: the `rankings` command is gone and `advise` ranks differently (see below).

@@ -33,17 +33,7 @@ crew makes them one group, led by the agent you are already talking to.
 
 ## How one feature gets built
 
-```mermaid
-flowchart LR
-  you["You<br>describe the feature"] --> main["main<br>splits the work, picks models"]
-  main --> fe["Frontend member<br>builds the UI"]
-  main --> be["Coding member<br>writes the service"]
-  fe <-- agree on the API --> be
-  fe --> qa["Testing member<br>checks and finds faults"]
-  be --> qa
-  qa -- a fault, straight to its owner --> fe
-  qa -- passed --> done["main<br>sums up and reports to you"]
-```
+![You describe the feature; main plans and picks models; the frontend and coding members agree on the API directly; the testing member checks and sends faults straight to the owner; once it passes, main sums up and reports; you can correct any member in its pane at any time](docs/flow.en.svg)
 
 | Stage | You say | What happens |
 |---|---|---|
